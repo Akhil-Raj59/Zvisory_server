@@ -126,6 +126,11 @@ const projectSchema = new Schema(
       default: '',
       index: true,
     },
+    reraUrl: {
+      type: String,
+      trim: true,
+      default: '',
+    },
     cardBanner: {
       type: String,
       trim: true,

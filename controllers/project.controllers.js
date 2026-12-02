@@ -344,10 +344,22 @@ export const getSimilarProjects = asyncHandler(async (req, res) => {
     .limit(limit)
     .lean();
 
+  // Enrich similar projects with amenities from ProjectDetail for comparison table
+  const similarIds = similar.map((p) => p._id);
+  const detailsList = await ProjectDetail.find({ projectId: { $in: similarIds } })
+    .select('projectId amenities')
+    .lean();
+  const detailsMap = new Map(detailsList.map((d) => [String(d.projectId), d]));
+
+  const enriched = similar.map((p) => {
+    const det = detailsMap.get(String(p._id));
+    return det ? { ...p, details: { amenities: det.amenities } } : p;
+  });
+
   res.status(200).json({
     success: true,
-    count: similar.length,
-    data: similar,
+    count: enriched.length,
+    data: enriched,
   });
 });
 

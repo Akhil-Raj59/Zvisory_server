@@ -29,6 +29,12 @@ const projectDetailSchema = new Schema(
       title: { type: String, default: '', trim: true },
       description: { type: String, default: '', trim: true },
       images: { type: [String], default: [] },
+      highlights: [
+        {
+          label: { type: String, required: true, trim: true },
+          icon: { type: String, default: '', trim: true },
+        },
+      ],
     },
     amenities: {
       heading: { type: String, default: 'Amenities', trim: true },
@@ -86,9 +92,20 @@ const projectDetailSchema = new Schema(
       {
         name: { type: String, default: 'Project Brochure', trim: true },
         type: { type: String, default: 'PDF', trim: true },
+        size: { type: String, default: '', trim: true },
         url: { type: String, required: true, trim: true },
       },
     ],
+    vrTourUrl: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    vrPreviewImage: {
+      type: String,
+      default: '',
+      trim: true,
+    },
     faqs: [
       {
         question: { type: String, required: true, trim: true },
