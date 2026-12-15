@@ -157,14 +157,13 @@ export const getProjects = asyncHandler(async (req, res) => {
         query.priceNumeric = { $gt: 0, $lt: 10000000 };
         break;
       case '1 - 2 Cr':
-      case '1 - 2 Cr':
-        query.priceNumeric = { $gte: 10000000, $lte: 20000000 };
+        query.priceNumeric = { $gte: 10000000, $lt: 20000000 };
         break;
       case '2 - 3 Cr':
-        query.priceNumeric = { $gte: 20000000, $lte: 30000000 };
+        query.priceNumeric = { $gte: 20000000, $lt: 30000000 };
         break;
       case '3 - 5 Cr':
-        query.priceNumeric = { $gte: 30000000, $lte: 50000000 };
+        query.priceNumeric = { $gte: 30000000, $lt: 50000000 };
         break;
       case '5 Cr +':
       case '5 Cr+':
@@ -175,7 +174,7 @@ export const getProjects = asyncHandler(async (req, res) => {
         query.priceNumeric = { $gt: 0, $lt: 15000000 };
         break;
       case '1.5 - 3 Cr':
-        query.priceNumeric = { $gte: 15000000, $lte: 30000000 };
+        query.priceNumeric = { $gte: 15000000, $lt: 30000000 };
         break;
       default:
         break;
