@@ -14,6 +14,8 @@ import developerRoutes from './routes/developer.router.js';
 import adminDeveloperRoutes from './routes/admin.developer.router.js';
 import leadRoutes from './routes/lead.router.js';
 import adminLeadRoutes from './routes/admin.lead.router.js';
+import bankRoutes from './routes/bank.router.js';
+import adminBankRoutes from './routes/admin.bank.router.js';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -62,6 +64,8 @@ app.use('/api/v1/developers', developerRoutes);
 app.use('/api/v1/admin/developers', adminDeveloperRoutes);
 app.use('/api/v1/leads', leadRoutes);
 app.use('/api/v1/admin/leads', adminLeadRoutes);
+app.use('/api/v1/banks', bankRoutes);
+app.use('/api/v1/admin/banks', adminBankRoutes);
 
 app.all('/{*any}', (_req, res) => {
   res.status(404).json({ success: false, message: 'Route not found' });

@@ -31,4 +31,21 @@ const upload = multer({
   fileFilter,
 });
 
+// Bank logo upload: PNG / SVG / WEBP only, 1MB max
+const bankLogoFilter = (_req, file, cb) => {
+  const allowedExtensions = ['.png', '.svg', '.webp'];
+  const ext = path.extname(file.originalname).toLowerCase();
+  if (allowedExtensions.includes(ext)) {
+    cb(null, true);
+  } else {
+    cb(new Error(`Unsupported file type: ${ext}. Allowed: PNG, SVG, WEBP`), false);
+  }
+};
+
+export const bankUpload = multer({
+  storage,
+  limits: { fileSize: 1 * 1024 * 1024 }, // 1MB max
+  fileFilter: bankLogoFilter,
+});
+
 export default upload;
