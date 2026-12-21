@@ -2,6 +2,7 @@ import Project from '../models/project.model.js';
 import ProjectDetail from '../models/projectDetail.model.js';
 import City from '../models/city.model.js';
 import Developer from '../models/developer.model.js';
+import Locality from '../models/locality.model.js';
 import asyncHandler from '../middleware/asyncHandler.middleware.js';
 import AppError from '../utils/appError.js';
 import {
@@ -108,16 +109,14 @@ export const adminDownloadImportTemplate = asyncHandler(async (_req, res, next) 
  * @param {object|null} existing - Existing Project lean doc (null for CREATE)
  * @param {object|null} existingDetail - Existing ProjectDetail lean doc (null for CREATE)
  */
-function buildProjectPayload(raw, title, developer, city, slug, existing, existingDetail) {
+function buildProjectPayload(raw, title, developer, hierarchy, slug, existing, existingDetail) {
   const ex = existing || {};
   const exd = existingDetail || {};
+  const city = hierarchy.city.name;
+  const locality = hierarchy.locality.name;
 
   // ── Project fields ─────────────────────────────────────────────
-  const microMarket = !isInvalid(raw.micro_market)
-    ? clean(raw.micro_market)
-    : (ex.microMarket || '');
-
-  const location = microMarket ? `${microMarket}, ${city}` : city;
+  const location = `${locality}, ${city}`;
 
   const startingPriceRaw = !isInvalid(raw.startingPrice)
     ? raw.startingPrice
@@ -176,7 +175,8 @@ function buildProjectPayload(raw, title, developer, city, slug, existing, existi
     title,
     developer,
     city,
-    microMarket,
+    cityId: hierarchy.city._id,
+    localityId: hierarchy.locality._id,
     location,
     categories,
     propertyType: !isInvalid(raw.propertyType) ? clean(raw.propertyType) : (ex.propertyType || 'Apartments'),
@@ -435,10 +435,18 @@ export const adminBulkImportProjects = asyncHandler(async (req, res, next) => {
     }
 
     // ── 5. Pre-load master data ────────────────────────────────
-    const allCities = await City.find({}).select('name slug').lean();
-    const allDevelopers = await Developer.find({}).select('name slug').lean();
+    const [allCities, allDevelopers, allLocalities] = await Promise.all([
+      City.find({}).select('name slug').lean(),
+      Developer.find({}).select('name slug').lean(),
+      Locality.find({}).select('name slug cityId isActive').lean(),
+    ]);
     const allCityMapByName = new Map(allCities.map((c) => [c.name.toLowerCase().trim(), c]));
     const allDeveloperMapByName = new Map(allDevelopers.map((d) => [d.name.toLowerCase().trim(), d]));
+    const localityByCityName = new Map();
+    allLocalities.forEach((l) => {
+      localityByCityName.set(`${String(l.cityId)}|${l.name.toLowerCase().trim()}`, l);
+      localityByCityName.set(`${String(l.cityId)}|${l.slug}`, l);
+    });
 
     // ── 6. Pre-load existing projects keyed by slug ────────────
     const existingProjects = await Project.find({}).select('_id slug').lean();
@@ -532,32 +540,75 @@ export const adminBulkImportProjects = asyncHandler(async (req, res, next) => {
         const cityNameRaw = rawLocations.split(';')[0].trim();
         const cityKey = cityNameRaw.toLowerCase().trim();
         let cityRecord = allCityMapByName.get(cityKey);
-        let city;
-
-        if (cityRecord) {
-          city = cityRecord.name;
-        } else {
+        if (!cityRecord) {
           const aliasMap = {
             gurgaon: 'Gurugram', bangalore: 'Bengaluru', madras: 'Chennai',
             bombay: 'Mumbai', 'new delhi': 'Delhi', calcutta: 'Kolkata',
           };
           const alias = aliasMap[cityKey];
-          if (alias && allCityMapByName.get(alias.toLowerCase())) {
-            city = allCityMapByName.get(alias.toLowerCase()).name;
-          } else {
-            results.failed++;
-            results.errors.push({
-              row: excelRow,
-              project: title,
-              slug: '',
-              action: 'none',
-              field: 'locations',
-              error: `City "${cityNameRaw}" is not registered in the system.`,
-              suggestion: `Create city "${cityNameRaw}" in City Management first, then re-upload.`,
-            });
-            continue;
-          }
+          if (alias) cityRecord = allCityMapByName.get(alias.toLowerCase());
         }
+        if (!cityRecord) {
+          results.failed++;
+          results.errors.push({
+            row: excelRow,
+            project: title,
+            slug: '',
+            action: 'none',
+            field: 'locations',
+            error: `City "${cityNameRaw}" is not registered in the system.`,
+            suggestion: `Create city "${cityNameRaw}" in City Management first, then re-upload.`,
+          });
+          continue;
+        }
+        const city = cityRecord.name;
+
+        // ── 7c2. Locality validation (must belong to the city) ───
+        const localityRaw = clean(raw.locality);
+        if (!localityRaw) {
+          results.failed++;
+          results.errors.push({
+            row: excelRow,
+            project: title,
+            slug: '',
+            action: 'none',
+            field: 'locality',
+            error: 'Locality is required.',
+            suggestion: 'Enter an existing Locality name for this city.',
+          });
+          continue;
+        }
+        const localityRecord =
+          localityByCityName.get(`${String(cityRecord._id)}|${localityRaw.toLowerCase().trim()}`) ||
+          localityByCityName.get(`${String(cityRecord._id)}|${localityRaw.toLowerCase().trim().replace(/\s+/g, '-')}`);
+        if (!localityRecord) {
+          results.failed++;
+          results.errors.push({
+            row: excelRow,
+            project: title,
+            slug: '',
+            action: 'none',
+            field: 'locality',
+            error: `Locality "${localityRaw}" does not exist in city "${city}".`,
+            suggestion: `Create locality "${localityRaw}" under "${city}" in Localities Management first, then re-upload.`,
+          });
+          continue;
+        }
+        if (localityRecord.isActive === false) {
+          results.failed++;
+          results.errors.push({
+            row: excelRow,
+            project: title,
+            slug: '',
+            action: 'none',
+            field: 'locality',
+            error: `Locality "${localityRecord.name}" is inactive.`,
+            suggestion: 'Activate the locality in Localities Management or choose another locality.',
+          });
+          continue;
+        }
+
+        const hierarchy = { city: cityRecord, locality: localityRecord };
 
         // ── 7d. Slug derivation ────────────────────────────────
         let slug = '';
@@ -617,7 +668,7 @@ export const adminBulkImportProjects = asyncHandler(async (req, res, next) => {
 
         // ── 7g. Build payload (create) or delta (update) ───────
         const { projectFields, detailFields } = buildProjectPayload(
-          raw, title, developer, city, slug,
+          raw, title, developer, hierarchy, slug,
           existingProject, existingDetail
         );
 
@@ -727,6 +778,53 @@ export const adminBulkImportProjects = asyncHandler(async (req, res, next) => {
     });
   } finally {
     deleteTempFile(tempFilePath);
+  }
+});
+
+/**
+ * Admin: Export all projects to an Excel workbook (city + locality only).
+ * GET /api/v1/admin/projects/export
+ */
+export const adminExportProjects = asyncHandler(async (_req, res, next) => {
+  try {
+    const XLSX = (await import('xlsx')).default;
+    const projects = await Project.find({})
+      .populate('cityId', 'name')
+      .populate('localityId', 'name')
+      .sort({ createdAt: 1 })
+      .lean();
+
+    const rows = projects.map((p) => ({
+      project_title: p.title,
+      keywords: p.slug,
+      developer: p.developer,
+      locations: p.cityId?.name || p.city || '',
+      locality: p.localityId?.name || p.locality || '',
+      startingPrice: p.startingPrice || '',
+      unitType: Array.isArray(p.unitConfigurations) ? p.unitConfigurations.join(', ') : '',
+      unit_sizes: p.unitSizes || '',
+      categories: Array.isArray(p.categories) ? p.categories.join(';') : '',
+      propertyType: p.propertyType || '',
+      paymentPlan: p.paymentPlan || '',
+      rera_number: p.reraNumber || '',
+      land_area: p.landArea || '',
+      total_units: p.totalUnits || '',
+      banner_url: p.bannerUrl || p.cardBanner || '',
+      status: p.status || '',
+      featured: p.featured ? 'true' : 'false',
+    }));
+
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.json_to_sheet(rows);
+    XLSX.utils.book_append_sheet(wb, ws, 'Projects');
+    const buffer = XLSX.write(wb, { bookType: 'xlsx', type: 'buffer' });
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="zvisory-projects-export.xlsx"');
+    res.setHeader('Content-Length', buffer.length);
+    res.send(buffer);
+  } catch (err) {
+    return next(new AppError(`Failed to export projects: ${err.message}`, 500));
   }
 });
 

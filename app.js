@@ -10,6 +10,8 @@ import projectRoutes from './routes/project.router.js';
 import adminProjectRoutes from './routes/admin.project.router.js';
 import cityRoutes from './routes/city.router.js';
 import adminCityRoutes from './routes/admin.city.router.js';
+import localityRoutes from './routes/locality.router.js';
+import adminLocalityRoutes from './routes/admin.locality.router.js';
 import developerRoutes from './routes/developer.router.js';
 import adminDeveloperRoutes from './routes/admin.developer.router.js';
 import leadRoutes from './routes/lead.router.js';
@@ -60,6 +62,8 @@ app.use('/api/v1/project', projectRoutes); // Backward compatibility
 app.use('/api/v1/admin', adminProjectRoutes);
 app.use('/api/v1/cities', cityRoutes);
 app.use('/api/v1/admin/cities', adminCityRoutes);
+app.use('/api/v1/localities', localityRoutes);
+app.use('/api/v1/admin/localities', adminLocalityRoutes);
 app.use('/api/v1/developers', developerRoutes);
 app.use('/api/v1/admin/developers', adminDeveloperRoutes);
 app.use('/api/v1/leads', leadRoutes);

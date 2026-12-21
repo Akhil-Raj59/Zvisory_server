@@ -1,22 +1,23 @@
 import City from '../models/city.model.js';
 import CityPageConfig from '../models/cityPageConfig.model.js';
 import Developer from '../models/developer.model.js';
+import Locality from '../models/locality.model.js';
 import Project from '../models/project.model.js';
 import {
   DEFAULT_PRICE_RANGES,
-  OTHER_CITY_NAMES,
   PROPERTY_TYPE_FILTERS,
   SEARCH_FILTER_KEYS,
   STATUS_FILTERS,
 } from '../config/cityPageDefinitions.js';
+import { serializeProject } from './locationHierarchy.service.js';
 
-// Only the project fields the city page cards need. Keeps the payload small.
 export const PROJECT_CARD_FIELDS = [
   'title',
   'slug',
   'developer',
   'city',
-  'microMarket',
+  'cityId',
+  'localityId',
   'location',
   'categories',
   'propertyType',
@@ -42,8 +43,13 @@ export const PROJECT_CARD_FIELDS = [
   'seo',
 ].join(' ');
 
+const PROJECT_CARD_POPULATE = [
+  { path: 'cityId', select: 'name slug' },
+  { path: 'localityId', select: 'name slug' },
+];
+
 export function escapeRegex(value = '') {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 export function normalizeKey(value) {
@@ -60,7 +66,7 @@ export function formatCrore(value) {
 export function getCityBaseMatch(city) {
   return {
     status: 'published',
-    city: { $regex: new RegExp(`^${escapeRegex(city.name)}$`, 'i') },
+    cityId: city._id,
   };
 }
 
@@ -76,14 +82,12 @@ export async function findPublishedCity(slug) {
   }).lean();
 }
 
-/**
- * Keep only supported filter categories and sum the database groups that map
- * to the same category. Unknown / dirty values are dropped.
- */
 export function mapSupportedGroups(groups, filters) {
   const labelByKey = new Map();
   filters.forEach((filter) => {
-    [filter.label, ...filter.aliases].forEach((alias) => labelByKey.set(normalizeKey(alias), filter.label));
+    [filter.label, ...filter.aliases].forEach((alias) =>
+      labelByKey.set(normalizeKey(alias), filter.label)
+    );
   });
 
   const totals = new Map();
@@ -112,23 +116,6 @@ export function mapSupportedGroups(groups, filters) {
         minPrice: item.minPrice ? formatCrore(item.minPrice) : '',
       };
     });
-}
-
-function searchKeywordMatch(baseMatch, value) {
-  const regex = new RegExp(escapeRegex(value), 'i');
-  return {
-    ...baseMatch,
-    $or: [
-      { title: regex },
-      { location: regex },
-      { city: regex },
-      { microMarket: regex },
-      { developer: regex },
-      { keywords: regex },
-      { secondaryKeywords: regex },
-      { categories: regex },
-    ],
-  };
 }
 
 function propertyTypeMatch(baseMatch, label) {
@@ -165,30 +152,17 @@ function propertyTypeMatch(baseMatch, label) {
   };
 }
 
-async function attachSearchCounts(baseMatch, microMarkets, propertyTypes) {
+async function attachTypeCounts(baseMatch, propertyTypes) {
   const facets = {};
-  microMarkets.forEach((item, index) => {
-    facets[`l${index}`] = [
-      { $match: searchKeywordMatch(baseMatch, item.name) },
-      { $count: 'count' },
-    ];
-  });
   PROPERTY_TYPE_FILTERS.forEach((filter, index) => {
     facets[`t${index}`] = [
       { $match: propertyTypeMatch(baseMatch, filter.label) },
       { $count: 'count' },
     ];
   });
-
   if (Object.keys(facets).length === 0) return;
-
   const [result] = await Project.aggregate([{ $facet: facets }]);
   if (!result) return;
-
-  microMarkets.forEach((item, index) => {
-    const row = result[`l${index}`];
-    item.projectCount = Array.isArray(row) && row[0] ? row[0].count : 0;
-  });
   propertyTypes.forEach((item) => {
     const filterIndex = PROPERTY_TYPE_FILTERS.findIndex((filter) => filter.label === item.label);
     const row = filterIndex >= 0 ? result[`t${filterIndex}`] : null;
@@ -196,13 +170,8 @@ async function attachSearchCounts(baseMatch, microMarkets, propertyTypes) {
   });
 }
 
-/**
- * Count projects per price range in one aggregation. Lower bound is inclusive,
- * upper bound is exclusive, null max is open-ended.
- */
 export async function computePriceRangeCounts(baseMatch, ranges) {
   if (!Array.isArray(ranges) || ranges.length === 0) return [];
-
   const facets = {};
   ranges.forEach((range, index) => {
     const min = Number(range.min) || 0;
@@ -215,7 +184,6 @@ export async function computePriceRangeCounts(baseMatch, ranges) {
       { $count: 'count' },
     ];
   });
-
   const [result] = await Project.aggregate([{ $facet: facets }]);
   return ranges.map((range, index) => {
     const row = result ? result[`p${index}`] : null;
@@ -228,16 +196,15 @@ export async function computePriceRangeCounts(baseMatch, ranges) {
   });
 }
 
-function buildCityDescription(city, { projectCount, developerCount, microMarkets, startingPrice }) {
+function buildCityDescription(city, { projectCount, developerCount, localities, startingPrice }) {
   if (city.description && city.description.trim()) return city.description.trim();
 
   if (!projectCount) {
     return `${city.name}${city.state ? `, ${city.state}` : ''} is part of the Zvisory coverage area. New verified developments will be listed here as they are published.`;
   }
 
-  const markets = microMarkets.slice(0, 3).map((item) => item.name);
-  const marketText =
-    markets.length > 0 ? ` Key micro-markets include ${markets.join(', ')}.` : '';
+  const names = localities.slice(0, 3).map((item) => item.name);
+  const localityText = names.length > 0 ? ` Key localities include ${names.join(', ')}.` : '';
   const priceText =
     startingPrice && startingPrice !== 'Price On Request'
       ? ` Homes here start from ${startingPrice}.`
@@ -247,16 +214,16 @@ function buildCityDescription(city, { projectCount, developerCount, microMarkets
       ? ` ${developerCount} verified ${developerCount === 1 ? 'developer has' : 'developers have'} live projects in this city.`
       : '';
 
-  return `Explore ${projectCount} verified ${projectCount === 1 ? 'development' : 'developments'} in ${city.name}${city.state ? `, ${city.state}` : ''}.${priceText}${marketText}${developerText}`;
+  return `Explore ${projectCount} verified ${projectCount === 1 ? 'development' : 'developments'} in ${city.name}${city.state ? `, ${city.state}` : ''}.${priceText}${localityText}${developerText}`;
 }
 
-export function buildTopSearches(city, { microMarkets, statuses, propertyTypes, priceRanges }) {
+export function buildTopSearches(city, { localities, statuses, propertyTypes, priceRanges }) {
   const links = [];
 
-  microMarkets.slice(0, 3).forEach((item) => {
+  localities.slice(0, 3).forEach((item) => {
     links.push({
       label: `Projects in ${item.name}, ${city.name}`,
-      filters: { city: city.name, q: item.name },
+      filters: { city: city.name, locality: item.slug || item.name },
     });
   });
 
@@ -321,100 +288,86 @@ function buildDeveloperEntry(group, doc, cityName) {
   };
 }
 
-/**
- * All dynamic city data used by both the public City Page and the admin
- * configuration screen. No config is applied here.
- */
 export async function computeCityInsights(city) {
   const baseMatch = getCityBaseMatch(city);
 
-  const publishedCityNames = await Project.distinct('city', { status: 'published' });
-  const cityNames = [...new Set([...publishedCityNames, ...OTHER_CITY_NAMES])]
-    .filter((name) => name && String(name).trim())
-    .map((name) => String(name).trim());
-  const cityNameKeys = new Set(cityNames.map((name) => normalizeKey(name)));
-  cityNameKeys.add(normalizeKey(city.name));
-  const cityNamePatterns = [...new Set(cityNames)].map(
-    (name) => new RegExp(`^${escapeRegex(name)}$`, 'i')
-  );
+  const [
+    projectCount,
+    localityGroups,
+    localityDocs,
+    statusGroups,
+    typeGroups,
+    developerGroups,
+    priceStats,
+  ] = await Promise.all([
+    Project.countDocuments(baseMatch),
+    Project.aggregate([
+      { $match: baseMatch },
+      {
+        $group: {
+          _id: '$localityId',
+          projectCount: { $sum: 1 },
+          minPrice: { $min: '$priceNumeric' },
+          unitSizes: { $addToSet: '$unitSizes' },
+        },
+      },
+    ]),
+    Locality.find({ cityId: city._id, isActive: true }).sort({ displayOrder: 1, name: 1 }).lean(),
+    Project.aggregate([
+      { $match: { ...baseMatch, launchStatus: { $nin: [null, ''] } } },
+      { $group: { _id: '$launchStatus', projectCount: { $sum: 1 }, minPrice: { $min: '$priceNumeric' } } },
+      { $sort: { projectCount: -1, _id: 1 } },
+    ]),
+    Project.aggregate([
+      { $match: { ...baseMatch, propertyType: { $nin: [null, ''] } } },
+      { $group: { _id: '$propertyType', projectCount: { $sum: 1 }, minPrice: { $min: '$priceNumeric' } } },
+      { $sort: { projectCount: -1, _id: 1 } },
+    ]),
+    Project.aggregate([
+      { $match: baseMatch },
+      {
+        $group: {
+          _id: { $toLower: '$developer' },
+          name: { $first: '$developer' },
+          projectCount: { $sum: 1 },
+          featuredProjectCount: { $sum: { $cond: [{ $eq: ['$featured', true] }, 1, 0] } },
+          minPrice: { $min: '$priceNumeric' },
+        },
+      },
+      { $sort: { featuredProjectCount: -1, projectCount: -1, name: 1 } },
+    ]),
+    Project.aggregate([
+      { $match: { ...baseMatch, priceNumeric: { $gt: 0 } } },
+      { $group: { _id: null, minPrice: { $min: '$priceNumeric' } } },
+    ]),
+  ]);
 
-  const [projectCount, microMarketGroups, statusGroups, typeGroups, developerGroups, priceStats] =
-    await Promise.all([
-      Project.countDocuments(baseMatch),
-      Project.aggregate([
-        {
-          $match: {
-            ...baseMatch,
-            // Never the city itself and never another city name.
-            microMarket: { $nin: [null, '', ...cityNamePatterns] },
-          },
-        },
-        {
-          $group: {
-            _id: '$microMarket',
-            projectCount: { $sum: 1 },
-            minPrice: { $min: '$priceNumeric' },
-            unitSizes: { $addToSet: '$unitSizes' },
-          },
-        },
-        { $sort: { projectCount: -1, _id: 1 } },
-      ]),
-      Project.aggregate([
-        { $match: { ...baseMatch, launchStatus: { $nin: [null, ''] } } },
-        {
-          $group: {
-            _id: '$launchStatus',
-            projectCount: { $sum: 1 },
-            minPrice: { $min: '$priceNumeric' },
-          },
-        },
-        { $sort: { projectCount: -1, _id: 1 } },
-      ]),
-      Project.aggregate([
-        { $match: { ...baseMatch, propertyType: { $nin: [null, ''] } } },
-        {
-          $group: {
-            _id: '$propertyType',
-            projectCount: { $sum: 1 },
-            minPrice: { $min: '$priceNumeric' },
-          },
-        },
-        { $sort: { projectCount: -1, _id: 1 } },
-      ]),
-      Project.aggregate([
-        { $match: baseMatch },
-        {
-          $group: {
-            _id: { $toLower: '$developer' },
-            name: { $first: '$developer' },
-            projectCount: { $sum: 1 },
-            featuredProjectCount: { $sum: { $cond: [{ $eq: ['$featured', true] }, 1, 0] } },
-            minPrice: { $min: '$priceNumeric' },
-          },
-        },
-        { $sort: { featuredProjectCount: -1, projectCount: -1, name: 1 } },
-      ]),
-      Project.aggregate([
-        { $match: { ...baseMatch, priceNumeric: { $gt: 0 } } },
-        { $group: { _id: null, minPrice: { $min: '$priceNumeric' } } },
-      ]),
-    ]);
+  const localityGroupMap = new Map(localityGroups.map((g) => [String(g._id), g]));
+  const localities = localityDocs
+    .map((loc) => {
+      const group = localityGroupMap.get(String(loc._id));
+      const area =
+        (group?.unitSizes || []).find((value) => value && String(value).trim()) || '';
+      return {
+        _id: loc._id,
+        localityId: String(loc._id),
+        name: loc.name,
+        slug: loc.slug,
+        image: loc.image || '',
+        isFeatured: Boolean(loc.isFeatured),
+        displayOrder: loc.displayOrder || 0,
+        projectCount: group?.projectCount || 0,
+        startingPrice: group?.minPrice > 0 ? formatCrore(group.minPrice) : '',
+        unitSizes: area,
+      };
+    })
+    .sort((a, b) => b.projectCount - a.projectCount || a.displayOrder - b.displayOrder || a.name.localeCompare(b.name));
 
-  const microMarkets = microMarketGroups.map((item) => {
-    const area = (item.unitSizes || []).find((value) => value && value.trim()) || '';
-    return {
-      name: item._id,
-      projectCount: item.projectCount,
-      startingPrice: item.minPrice > 0 ? formatCrore(item.minPrice) : '',
-      unitSizes: area,
-    };
-  });
   const statuses = mapSupportedGroups(statusGroups, STATUS_FILTERS);
   const propertyTypes = mapSupportedGroups(typeGroups, PROPERTY_TYPE_FILTERS);
   const startingPrice = priceStats[0]?.minPrice > 0 ? formatCrore(priceStats[0].minPrice) : '';
 
-  // Make every card count equal the Search Page result count for its link.
-  await attachSearchCounts(baseMatch, microMarkets, propertyTypes);
+  await attachTypeCounts(baseMatch, propertyTypes);
 
   const developerDocs = await Developer.find({ status: 'published' })
     .select('name slug logo headquarters shortDescription')
@@ -425,9 +378,8 @@ export async function computeCityInsights(city) {
 
   return {
     baseMatch,
-    cityNameKeys,
     projectCount,
-    microMarkets,
+    localities,
     statuses,
     propertyTypes,
     developerGroups: developerGroups.filter((group) => group.name && group.name.trim()),
@@ -436,35 +388,34 @@ export async function computeCityInsights(city) {
   };
 }
 
-/**
- * Build the complete public City Page payload. If the city has no saved
- * configuration, backward-compatible defaults that match the original City Page
- * are returned.
- */
 export async function buildCityPageOverviewData(city, options = {}) {
   const featuredLimit = Math.min(12, Math.max(1, parseInt(options.featuredLimit, 10) || 6));
   const developerLimit = Math.min(24, Math.max(1, parseInt(options.developerLimit, 10) || 8));
 
-  const [config, insights, featuredProjects] = await Promise.all([
+  const [config, insights, featuredDocs] = await Promise.all([
     CityPageConfig.findOne({ city: city._id }).lean(),
     computeCityInsights(city),
     Project.find({ ...getCityBaseMatch(city), featured: true })
       .sort({ createdAt: -1 })
       .limit(featuredLimit)
       .select(PROJECT_CARD_FIELDS)
+      .populate(PROJECT_CARD_POPULATE)
       .lean(),
   ]);
+  const featuredProjects = featuredDocs.map(serializeProject);
 
   const {
     baseMatch,
     projectCount,
-    microMarkets: allMicroMarkets,
+    localities: allLocalities,
     statuses: allStatuses,
     propertyTypes: allPropertyTypes,
     developerGroups,
     developerDocMap,
     startingPrice,
   } = insights;
+
+  const localityById = new Map(allLocalities.map((item) => [String(item.localityId), item]));
 
   let projectsByLocation;
   let projectsByStatus;
@@ -474,14 +425,10 @@ export async function buildCityPageOverviewData(city, options = {}) {
   let topSearches;
 
   if (config) {
-    // -- Admin configured sections ------------------------------------------
-    const microMarketByKey = new Map(
-      allMicroMarkets.map((item) => [normalizeKey(item.name), item])
-    );
     projectsByLocation = [...(config.locations || [])]
       .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
       .filter((entry) => entry.enabled !== false)
-      .map((entry) => microMarketByKey.get(normalizeKey(entry.name)))
+      .map((entry) => localityById.get(String(entry.locality)))
       .filter(Boolean);
 
     const statusDefByKey = new Map(STATUS_FILTERS.map((item) => [item.key, item]));
@@ -545,8 +492,7 @@ export async function buildCityPageOverviewData(city, options = {}) {
         filters: cleanPublicFilters(entry.filters, city.name),
       }));
   } else {
-    // -- Backward-compatible defaults ---------------------------------------
-    projectsByLocation = allMicroMarkets;
+    projectsByLocation = allLocalities;
     projectsByStatus = allStatuses;
     projectsByType = allPropertyTypes;
     projectsByPriceRange = await computePriceRangeCounts(baseMatch, DEFAULT_PRICE_RANGES);
@@ -555,7 +501,7 @@ export async function buildCityPageOverviewData(city, options = {}) {
       return buildDeveloperEntry(group, doc, city.name);
     });
     topSearches = buildTopSearches(city, {
-      microMarkets: allMicroMarkets,
+      localities: allLocalities,
       statuses: allStatuses,
       propertyTypes: allPropertyTypes,
       priceRanges: projectsByPriceRange,
@@ -566,7 +512,7 @@ export async function buildCityPageOverviewData(city, options = {}) {
   const cityDescription = buildCityDescription(city, {
     projectCount,
     developerCount,
-    microMarkets: projectsByLocation.length > 0 ? projectsByLocation : allMicroMarkets,
+    localities: projectsByLocation.length > 0 ? projectsByLocation : allLocalities,
     startingPrice,
   });
 
@@ -584,13 +530,12 @@ export async function buildCityPageOverviewData(city, options = {}) {
       shortDescription: city.shortDescription || '',
       description: cityDescription,
       highlights: city.highlights || [],
-      localities: city.localities || [],
       gallery: city.gallery || [],
       seo: city.seo || {},
       status: city.status,
       projectCount,
       developerCount,
-      microMarketCount: projectsByLocation.length,
+      localityCount: projectsByLocation.length,
     },
     featuredProjects,
     projectsByLocation,

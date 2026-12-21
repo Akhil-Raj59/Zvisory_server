@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import City from '../models/city.model.js';
 import CityPageConfig from '../models/cityPageConfig.model.js';
+import Locality from '../models/locality.model.js';
 import Project from '../models/project.model.js';
 import asyncHandler from '../middleware/asyncHandler.middleware.js';
 import AppError from '../utils/appError.js';
@@ -39,27 +40,16 @@ async function buildAdminContext(city) {
     new Set(rawCategories.flat().map((value) => String(value || '').trim()).filter(Boolean))
   ).sort((a, b) => a.localeCompare(b));
 
-  // Locations come from existing project micro-markets plus City localities.
-  // Dirty values that are another city name are never offered.
-  const locationMap = new Map();
-  insights.microMarkets.forEach((item) => {
-    locationMap.set(normalizeKey(item.name), {
-      name: item.name,
-      projectCount: item.projectCount,
-      startingPrice: item.startingPrice || '',
-      source: 'projects',
-    });
-  });
-  (city.localities || []).forEach((raw) => {
-    const name = String(raw || '').trim();
-    if (!name) return;
-    const key = normalizeKey(name);
-    if (!key || insights.cityNameKeys.has(key) || locationMap.has(key)) return;
-    locationMap.set(key, { name, projectCount: 0, startingPrice: '', source: 'city' });
-  });
-  const locations = [...locationMap.values()].sort(
-    (a, b) => b.projectCount - a.projectCount || a.name.localeCompare(b.name)
-  );
+  // Locality options come from the Locality collection (active records only)
+  // with live counts across all projects of the locality.
+  const localities = insights.localities.map((item) => ({
+    _id: item.localityId,
+    locality: item.localityId,
+    name: item.name,
+    slug: item.slug,
+    projectCount: item.projectCount,
+    startingPrice: item.startingPrice || '',
+  }));
 
   // Developer options are existing Developer records with published projects
   // in this city, matched by the existing Project.developer name convention.
@@ -100,7 +90,7 @@ async function buildAdminContext(city) {
 
   const defaultRanges = await computePriceRangeCounts(insights.baseMatch, DEFAULT_PRICE_RANGES);
   const defaultSearches = buildTopSearches(city, {
-    microMarkets: insights.microMarkets,
+    localities: insights.localities,
     statuses: insights.statuses,
     propertyTypes: insights.propertyTypes,
     priceRanges: defaultRanges,
@@ -110,7 +100,7 @@ async function buildAdminContext(city) {
     insights,
     categories,
     options: {
-      locations,
+      locations: localities,
       statuses: statusOptions,
       propertyTypes: propertyTypeOptions,
       developers,
@@ -121,12 +111,12 @@ async function buildAdminContext(city) {
         unitConfigs: SEARCH_UNIT_CONFIG_OPTIONS,
         categories,
         developers: developers.map((item) => item.name),
-        locations: locations.map((item) => item.name),
+        locations: localities.map((item) => item.name),
       },
     },
     defaultConfig: {
-      locations: locations.map((item, index) => ({
-        name: item.name,
+      locations: localities.map((item, index) => ({
+        locality: item._id,
         enabled: true,
         order: index,
       })),
@@ -169,13 +159,16 @@ function serializeAdminConfig(city, configDoc, ctx) {
   if (!configDoc) {
     return {
       config: {
-        locations: ctx.defaultConfig.locations.map((item) => ({
-          ...item,
-          available: true,
-          projectCount:
-            options.locations.find((loc) => normalizeKey(loc.name) === normalizeKey(item.name))
-              ?.projectCount || 0,
-        })),
+        locations: ctx.defaultConfig.locations.map((item) => {
+          const option = options.locations.find((loc) => String(loc._id) === String(item.locality));
+          return {
+            ...item,
+            name: option?.name || '',
+            slug: option?.slug || '',
+            available: Boolean(option),
+            projectCount: option?.projectCount || 0,
+          };
+        }),
         statuses: ctx.defaultConfig.statuses.map((item) => {
           const def = STATUS_FILTERS.find((s) => s.key === item.key);
           const option = options.statuses.find((s) => s.key === item.key);
@@ -212,9 +205,7 @@ function serializeAdminConfig(city, configDoc, ctx) {
     };
   }
 
-  const locationOptionMap = new Map(
-    options.locations.map((item) => [normalizeKey(item.name), item])
-  );
+  const locationOptionMap = new Map(options.locations.map((item) => [String(item._id), item]));
   const devOptionMap = new Map(options.developers.map((item) => [item._id, item]));
   const statusOptionMap = new Map(options.statuses.map((item) => [item.key, item]));
   const typeOptionMap = new Map(options.propertyTypes.map((item) => [item.key, item]));
@@ -222,14 +213,17 @@ function serializeAdminConfig(city, configDoc, ctx) {
   const locations = [...(configDoc.locations || [])]
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
     .map((entry) => {
-      const option = locationOptionMap.get(normalizeKey(entry.name));
+      const id = String(entry.locality);
+      const option = locationOptionMap.get(id);
       if (!option) {
         warnings.push(
-          `Location "${entry.name}" is selected but has no active projects or is not available for ${city.name}.`
+          `Locality "${id}" is selected but is not an active locality of ${city.name}.`
         );
       }
       return {
-        name: entry.name,
+        locality: id,
+        name: option?.name || '',
+        slug: option?.slug || '',
         enabled: entry.enabled !== false,
         order: entry.order ?? 0,
         available: Boolean(option),
@@ -354,7 +348,7 @@ async function buildAdminResponse(city, configDoc, ctx) {
  * Admin: Get City Page configuration, supported options and live counts
  * GET /api/v1/admin/cities/:id/page-config
  */
-export const adminGetCityPageConfig = asyncHandler(async (req, res, next) => {
+export const adminGetCityPageConfig = asyncHandler(async (req, res) => {
   const city = await loadCity(req.params.id);
   const ctx = await buildAdminContext(city);
   const configDoc = await CityPageConfig.findOne({ city: city._id }).lean();
@@ -379,34 +373,28 @@ export const adminUpdateCityPageConfig = asyncHandler(async (req, res, next) => 
   const { insights, options } = ctx;
   const payload = parsed.data;
 
-  // ── Locations ──────────────────────────────────────────────────────────
-  const locationOptionMap = new Map(
-    options.locations.map((item) => [normalizeKey(item.name), item.name])
-  );
+  // ── Locations (Locality ObjectIds) ─────────────────────────────────────
+  const locationOptionMap = new Map(options.locations.map((item) => [String(item._id), item]));
   const seenLocations = new Set();
   const locations = payload.locations.map((entry, index) => {
-    const key = normalizeKey(entry.name);
-    const canonical = locationOptionMap.get(key);
-    if (!canonical) {
-      throw new AppError(`Location "${entry.name.trim()}" is not available for ${city.name}.`, 400);
+    const id = String(entry.locality);
+    const option = locationOptionMap.get(id);
+    if (!option) {
+      throw new AppError(`Locality "${id}" is not an active locality of ${city.name}.`, 400);
     }
-    if (seenLocations.has(key)) {
-      throw new AppError(`Location "${canonical}" is selected more than once.`, 400);
+    if (seenLocations.has(id)) {
+      throw new AppError(`Locality "${option.name}" is selected more than once.`, 400);
     }
-    seenLocations.add(key);
-    return { name: canonical, enabled: entry.enabled !== false, order: index };
+    seenLocations.add(id);
+    return { locality: new mongoose.Types.ObjectId(id), enabled: entry.enabled !== false, order: index };
   });
 
   // ── Statuses ───────────────────────────────────────────────────────────
   const statusKeySet = new Set(STATUS_FILTERS.map((item) => item.key));
   const seenStatuses = new Set();
   const statuses = payload.statuses.map((entry, index) => {
-    if (!statusKeySet.has(entry.key)) {
-      throw new AppError(`Status "${entry.key}" is not supported.`, 400);
-    }
-    if (seenStatuses.has(entry.key)) {
-      throw new AppError(`Status "${entry.key}" is selected more than once.`, 400);
-    }
+    if (!statusKeySet.has(entry.key)) throw new AppError(`Status "${entry.key}" is not supported.`, 400);
+    if (seenStatuses.has(entry.key)) throw new AppError(`Status "${entry.key}" is selected more than once.`, 400);
     seenStatuses.add(entry.key);
     return { key: entry.key, enabled: entry.enabled !== false, order: index };
   });
@@ -415,12 +403,8 @@ export const adminUpdateCityPageConfig = asyncHandler(async (req, res, next) => 
   const typeKeySet = new Set(PROPERTY_TYPE_FILTERS.map((item) => item.key));
   const seenTypes = new Set();
   const propertyTypes = payload.propertyTypes.map((entry, index) => {
-    if (!typeKeySet.has(entry.key)) {
-      throw new AppError(`Property type "${entry.key}" is not supported.`, 400);
-    }
-    if (seenTypes.has(entry.key)) {
-      throw new AppError(`Property type "${entry.key}" is selected more than once.`, 400);
-    }
+    if (!typeKeySet.has(entry.key)) throw new AppError(`Property type "${entry.key}" is not supported.`, 400);
+    if (seenTypes.has(entry.key)) throw new AppError(`Property type "${entry.key}" is selected more than once.`, 400);
     seenTypes.add(entry.key);
     return { key: entry.key, enabled: entry.enabled !== false, order: index };
   });
@@ -432,39 +416,27 @@ export const adminUpdateCityPageConfig = asyncHandler(async (req, res, next) => 
     if (!label) throw new AppError('Price range label is required.', 400);
     if (label.length > 60) throw new AppError('Price range label cannot exceed 60 characters.', 400);
     const labelKey = label.toLowerCase();
-    if (seenRangeLabels.has(labelKey)) {
-      throw new AppError(`Price range label "${label}" is used more than once.`, 400);
-    }
+    if (seenRangeLabels.has(labelKey)) throw new AppError(`Price range label "${label}" is used more than once.`, 400);
     seenRangeLabels.add(labelKey);
 
     const min = Number(entry.min);
     const max = entry.max === null || entry.max === undefined ? null : Number(entry.max);
-    if (!Number.isFinite(min) || min < 0) {
-      throw new AppError(`Price range "${label}" needs a valid minimum price.`, 400);
-    }
+    if (!Number.isFinite(min) || min < 0) throw new AppError(`Price range "${label}" needs a valid minimum price.`, 400);
     if (max !== null && (!Number.isFinite(max) || max <= min)) {
       throw new AppError(`Price range "${label}" maximum must be greater than its minimum.`, 400);
     }
     return { label, min, max, enabled: entry.enabled !== false, order: index };
   });
 
-  const enabledRanges = priceRanges
-    .filter((range) => range.enabled)
-    .sort((a, b) => a.min - b.min);
+  const enabledRanges = priceRanges.filter((range) => range.enabled).sort((a, b) => a.min - b.min);
   for (let i = 1; i < enabledRanges.length; i += 1) {
     const previous = enabledRanges[i - 1];
     const current = enabledRanges[i];
     if (previous.max === null) {
-      throw new AppError(
-        `Price range "${previous.label}" is open-ended and overlaps "${current.label}".`,
-        400
-      );
+      throw new AppError(`Price range "${previous.label}" is open-ended and overlaps "${current.label}".`, 400);
     }
     if (previous.max > current.min) {
-      throw new AppError(
-        `Price ranges "${previous.label}" and "${current.label}" overlap.`,
-        400
-      );
+      throw new AppError(`Price ranges "${previous.label}" and "${current.label}" overlap.`, 400);
     }
   }
 
@@ -474,14 +446,9 @@ export const adminUpdateCityPageConfig = asyncHandler(async (req, res, next) => 
   const featuredDevelopers = payload.featuredDevelopers.map((entry, index) => {
     const option = developerOptionMap.get(entry.developer);
     if (!option) {
-      throw new AppError(
-        `Developer "${entry.developer}" is not linked to any published project in ${city.name}.`,
-        400
-      );
+      throw new AppError(`Developer "${entry.developer}" is not linked to any published project in ${city.name}.`, 400);
     }
-    if (seenDevelopers.has(option._id)) {
-      throw new AppError(`Developer "${option.name}" is selected more than once.`, 400);
-    }
+    if (seenDevelopers.has(option._id)) throw new AppError(`Developer "${option.name}" is selected more than once.`, 400);
     seenDevelopers.add(option._id);
     return {
       developer: new mongoose.Types.ObjectId(option._id),
@@ -491,9 +458,12 @@ export const adminUpdateCityPageConfig = asyncHandler(async (req, res, next) => 
   });
 
   // ── Top Property Searches ──────────────────────────────────────────────
-  const locationKeyMap = new Map(
-    options.locations.map((item) => [normalizeKey(item.name), item.name])
-  );
+  const localityKeyMap = new Map();
+  options.locations.forEach((item) => {
+    localityKeyMap.set(normalizeKey(item.name), item.name);
+    localityKeyMap.set(normalizeKey(item.slug), item.name);
+    localityKeyMap.set(String(item._id), item.name);
+  });
   const searchStatusMap = new Map(SEARCH_STATUS_OPTIONS.map((v) => [v.toLowerCase(), v]));
   const searchTypeMap = new Map(SEARCH_PROPERTY_TYPES.map((v) => [v.toLowerCase(), v]));
   const searchBudgetMap = new Map(SEARCH_BUDGET_OPTIONS.map((v) => [normalizeKey(v), v]));
@@ -505,9 +475,7 @@ export const adminUpdateCityPageConfig = asyncHandler(async (req, res, next) => 
   const topSearches = payload.topSearches.map((entry, index) => {
     const label = entry.label.trim();
     if (!label) throw new AppError('Top search title is required.', 400);
-    if (label.length > 120) {
-      throw new AppError('Top search title cannot exceed 120 characters.', 400);
-    }
+    if (label.length > 120) throw new AppError('Top search title cannot exceed 120 characters.', 400);
 
     const rawFilters = entry.filters || {};
     const filters = { city: city.name };
@@ -522,52 +490,42 @@ export const adminUpdateCityPageConfig = asyncHandler(async (req, res, next) => 
       if (!text) return;
 
       if (key === 'q') {
-        const canonical = locationKeyMap.get(normalizeKey(text));
+        const canonical = localityKeyMap.get(normalizeKey(text));
         if (!canonical) {
-          throw new AppError(
-            `Search "${label}": location "${text}" is not available for ${city.name}.`,
-            400
-          );
+          throw new AppError(`Search "${label}": location "${text}" is not available for ${city.name}.`, 400);
         }
         filters.q = canonical;
+      } else if (key === 'locality') {
+        const canonical = localityKeyMap.get(normalizeKey(text)) || localityKeyMap.get(text);
+        if (!canonical) {
+          throw new AppError(`Search "${label}": locality "${text}" is not available for ${city.name}.`, 400);
+        }
+        filters.locality = canonical;
       } else if (key === 'status') {
         const canonical = searchStatusMap.get(text.toLowerCase());
-        if (!canonical) {
-          throw new AppError(`Search "${label}": status "${text}" is not supported.`, 400);
-        }
+        if (!canonical) throw new AppError(`Search "${label}": status "${text}" is not supported.`, 400);
         filters.status = canonical;
       } else if (key === 'propertyType') {
         const canonical = searchTypeMap.get(text.toLowerCase());
-        if (!canonical) {
-          throw new AppError(`Search "${label}": property type "${text}" is not supported.`, 400);
-        }
+        if (!canonical) throw new AppError(`Search "${label}": property type "${text}" is not supported.`, 400);
         filters.propertyType = canonical;
       } else if (key === 'budget') {
         const canonical = searchBudgetMap.get(normalizeKey(text));
-        if (!canonical) {
-          throw new AppError(`Search "${label}": budget "${text}" is not supported.`, 400);
-        }
+        if (!canonical) throw new AppError(`Search "${label}": budget "${text}" is not supported.`, 400);
         filters.budget = canonical;
       } else if (key === 'developer') {
         const canonical = cityDeveloperMap.get(text.toLowerCase());
         if (!canonical) {
-          throw new AppError(
-            `Search "${label}": developer "${text}" is not linked to ${city.name}.`,
-            400
-          );
+          throw new AppError(`Search "${label}": developer "${text}" is not linked to ${city.name}.`, 400);
         }
         filters.developer = canonical;
       } else if (key === 'unitConfig') {
         const canonical = unitConfigMap.get(text.toLowerCase());
-        if (!canonical) {
-          throw new AppError(`Search "${label}": configuration "${text}" is not supported.`, 400);
-        }
+        if (!canonical) throw new AppError(`Search "${label}": configuration "${text}" is not supported.`, 400);
         filters.unitConfig = canonical;
       } else if (key === 'category') {
         const canonical = categoryMap.get(text.toLowerCase());
-        if (!canonical) {
-          throw new AppError(`Search "${label}": category "${text}" is not supported.`, 400);
-        }
+        if (!canonical) throw new AppError(`Search "${label}": category "${text}" is not supported.`, 400);
         filters.category = canonical;
       } else if (key === 'minPrice' || key === 'maxPrice') {
         const num = Number(text);
@@ -579,20 +537,14 @@ export const adminUpdateCityPageConfig = asyncHandler(async (req, res, next) => 
     });
 
     if (filters.budget && (filters.minPrice !== undefined || filters.maxPrice !== undefined)) {
-      throw new AppError(
-        `Search "${label}" cannot use both a budget label and a custom price range.`,
-        400
-      );
+      throw new AppError(`Search "${label}" cannot use both a budget label and a custom price range.`, 400);
     }
     if (
       filters.minPrice !== undefined &&
       filters.maxPrice !== undefined &&
       filters.maxPrice <= filters.minPrice
     ) {
-      throw new AppError(
-        `Search "${label}": maximum price must be greater than minimum price.`,
-        400
-      );
+      throw new AppError(`Search "${label}": maximum price must be greater than minimum price.`, 400);
     }
 
     return { label, filters, enabled: entry.enabled !== false, order: index };

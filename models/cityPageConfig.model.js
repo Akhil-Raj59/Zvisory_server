@@ -14,7 +14,7 @@ const cityPageConfigSchema = new Schema(
     },
     locations: [
       {
-        name: { type: String, required: true, trim: true },
+        locality: { type: Schema.Types.ObjectId, ref: 'Locality', required: true },
         enabled: { type: Boolean, default: true },
         order: { type: Number, default: 0 },
       },

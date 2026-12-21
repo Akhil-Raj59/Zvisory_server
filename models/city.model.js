@@ -52,10 +52,6 @@ const citySchema = new Schema(
       type: [String],
       default: [],
     },
-    localities: {
-      type: [String],
-      default: [],
-    },
     gallery: {
       type: [String],
       default: [],
@@ -114,13 +110,11 @@ citySchema.index(
     state: 'text',
     shortDescription: 'text',
     description: 'text',
-    localities: 'text',
   },
   {
     weights: {
       name: 10,
       state: 5,
-      localities: 4,
       shortDescription: 2,
       description: 1,
     },

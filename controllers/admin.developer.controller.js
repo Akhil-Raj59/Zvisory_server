@@ -207,7 +207,7 @@ export const adminGetDeveloperProjects = asyncHandler(async (req, res, next) => 
   if (search && search.trim()) {
     const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const regex = new RegExp(escaped, 'i');
-    query.$or = [{ title: regex }, { city: regex }, { slug: regex }, { microMarket: regex }];
+    query.$or = [{ title: regex }, { city: regex }, { slug: regex }, { location: regex }];
   }
 
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
@@ -280,6 +280,8 @@ export const adminCreateDeveloper = asyncHandler(async (req, res, next) => {
     headquarters: (data.headquarters || '').trim(),
     seo: data.seo || {},
     status: data.status || 'published',
+    isFeatured: Boolean(data.isFeatured),
+    displayOrder: Number(data.displayOrder) || 0,
     projectCount: existingProjectCount,
   });
 
@@ -351,6 +353,8 @@ export const adminUpdateDeveloper = asyncHandler(async (req, res, next) => {
   if (data.headquarters !== undefined) developer.headquarters = data.headquarters.trim();
   if (data.seo !== undefined) developer.seo = { ...developer.seo, ...data.seo };
   if (data.status !== undefined) developer.status = data.status;
+  if (data.isFeatured !== undefined) developer.isFeatured = Boolean(data.isFeatured);
+  if (data.displayOrder !== undefined) developer.displayOrder = Number(data.displayOrder) || 0;
 
   // If canonical name changed, update associated projects
   if (oldName !== newName) {

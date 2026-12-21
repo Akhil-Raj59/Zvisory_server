@@ -8,9 +8,12 @@ import AppError from '../utils/appError.js';
  * GET /api/v1/developers
  */
 export const getPublicDevelopers = asyncHandler(async (req, res) => {
-  const { search, sort = 'projects_desc', limit } = req.query;
+  const { search, sort = 'projects_desc', limit, featured } = req.query;
 
   const query = { status: 'published' };
+  if (featured === 'true' || featured === '1') {
+    query.isFeatured = true;
+  }
 
   if (search && search.trim()) {
     const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -18,14 +21,23 @@ export const getPublicDevelopers = asyncHandler(async (req, res) => {
     query.$or = [{ name: regex }, { slug: regex }, { headquarters: regex }, { shortDescription: regex }];
   }
 
-  // Aggregate published project counts grouped by lowercase developer name
-  const [developers, projectCounts] = await Promise.all([
+  // Aggregate published project counts and active cities once (no N+1).
+  const [developers, projectCounts, cityGroups] = await Promise.all([
     Developer.find(query).lean(),
     Project.aggregate([
       { $match: { status: 'published' } },
       { $group: { _id: { $toLower: '$developer' }, count: { $sum: 1 }, minPrice: { $min: '$priceNumeric' } } },
     ]),
+    Project.aggregate([
+      { $match: { status: 'published', city: { $nin: [null, ''] } } },
+      { $group: { _id: { $toLower: '$developer' }, cities: { $addToSet: '$city' } } },
+    ]),
   ]);
+
+  const citiesMap = new Map();
+  cityGroups.forEach((group) => {
+    if (group._id) citiesMap.set(group._id, (group.cities || []).filter(Boolean).sort());
+  });
 
   const countMap = new Map();
   const priceMap = new Map();
@@ -54,6 +66,9 @@ export const getPublicDevelopers = asyncHandler(async (req, res) => {
       headquarters: dev.headquarters || '',
       projectCount: liveCount,
       minPrice: minNumeric ? `₹${(minNumeric / 10000000).toFixed(2)} Cr*` : 'Price On Request',
+      isFeatured: Boolean(dev.isFeatured),
+      displayOrder: dev.displayOrder || 0,
+      citiesActive: citiesMap.get(key) || [],
       status: dev.status,
       seo: dev.seo || {},
       createdAt: dev.createdAt,
@@ -68,6 +83,8 @@ export const getPublicDevelopers = asyncHandler(async (req, res) => {
     result.sort((a, b) => b.name.localeCompare(a.name));
   } else if (sort === 'oldest') {
     result.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  } else if (sort === 'display_order' || sort === 'featured') {
+    result.sort((a, b) => (a.displayOrder ?? 0) - (b.displayOrder ?? 0) || a.name.localeCompare(b.name));
   } else {
     // projects_desc by default
     result.sort((a, b) => b.projectCount - a.projectCount || a.name.localeCompare(b.name));
@@ -127,6 +144,8 @@ export const getPublicDeveloperBySlug = asyncHandler(async (req, res, next) => {
       ...developer,
       projectCount: publishedProjectsCount,
       publishedProjectsCount,
+      isFeatured: Boolean(developer.isFeatured),
+      displayOrder: developer.displayOrder || 0,
       citiesActive: citiesActive.filter(Boolean),
     },
   });

@@ -22,6 +22,8 @@ export const createDeveloperSchema = z.object({
     .optional()
     .default({}),
   status: z.enum(['draft', 'published', 'archived']).optional().default('published'),
+  isFeatured: z.boolean().optional().default(false),
+  displayOrder: z.coerce.number().int().optional().default(0),
 });
 
 export const updateDeveloperSchema = createDeveloperSchema.partial();

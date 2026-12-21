@@ -1,6 +1,9 @@
 import mongoose from 'mongoose';
 import City from '../models/city.model.js';
+import Locality from '../models/locality.model.js';
+import CityPageConfig from '../models/cityPageConfig.model.js';
 import Project from '../models/project.model.js';
+import { buildLocationStrings, resolveHierarchySearchIds } from '../services/locationHierarchy.service.js';
 import asyncHandler from '../middleware/asyncHandler.middleware.js';
 import AppError from '../utils/appError.js';
 import {
@@ -61,14 +64,14 @@ export const adminGetCities = asyncHandler(async (req, res) => {
   const skip = (pageNum - 1) * limitNum;
 
   // Run queries in parallel
-  const [citiesDocs, total, statusCounts, projectAggregation] = await Promise.all([
+  const [citiesDocs, total, statusCounts, projectAggregation, localityAggregation] = await Promise.all([
     City.find(query).skip(skip).limit(limitNum).lean(),
     City.countDocuments(query),
     City.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]),
     Project.aggregate([
       {
         $group: {
-          _id: { $toLower: '$city' },
+          _id: '$cityId',
           total: { $sum: 1 },
           published: { $sum: { $cond: [{ $eq: ['$status', 'published'] }, 1, 0] } },
           draft: { $sum: { $cond: [{ $eq: ['$status', 'draft'] }, 1, 0] } },
@@ -76,13 +79,19 @@ export const adminGetCities = asyncHandler(async (req, res) => {
         },
       },
     ]),
+    Locality.aggregate([{ $group: { _id: '$cityId', count: { $sum: 1 }, active: { $sum: { $cond: [{ $eq: ['$isActive', true] }, 1, 0] } } } }]),
   ]);
+
+  const localityMap = new Map();
+  localityAggregation.forEach((agg) => {
+    if (agg._id) localityMap.set(String(agg._id), { total: agg.count, active: agg.active });
+  });
 
   // Build project counts lookup map
   const projectMap = new Map();
   projectAggregation.forEach((agg) => {
     if (agg._id) {
-      projectMap.set(agg._id, {
+      projectMap.set(String(agg._id), {
         total: agg.total,
         published: agg.published,
         draft: agg.draft,
@@ -107,8 +116,9 @@ export const adminGetCities = asyncHandler(async (req, res) => {
 
   // Attach live project counts
   const enrichedCities = citiesDocs.map((city) => {
-    const key = (city.name || '').toLowerCase().trim();
+    const key = String(city._id);
     const stats = projectMap.get(key) || { total: 0, published: 0, draft: 0, archived: 0 };
+    const locStats = localityMap.get(key) || { total: 0, active: 0 };
 
     return {
       ...city,
@@ -117,6 +127,8 @@ export const adminGetCities = asyncHandler(async (req, res) => {
       publishedProjectsCount: stats.published,
       draftProjectsCount: stats.draft,
       archivedProjectsCount: stats.archived,
+      localityCount: locStats.total,
+      activeLocalityCount: locStats.active,
     };
   });
 
@@ -161,10 +173,10 @@ export const adminGetCityById = asyncHandler(async (req, res, next) => {
     return next(new AppError('City not found', 404));
   }
 
-  const escapedName = city.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const cityMatch = { cityId: city._id };
   const [projectStats, recentProjects] = await Promise.all([
     Project.aggregate([
-      { $match: { city: { $regex: new RegExp(`^${escapedName}$`, 'i') } } },
+      { $match: cityMatch },
       {
         $group: {
           _id: '$status',
@@ -172,7 +184,7 @@ export const adminGetCityById = asyncHandler(async (req, res, next) => {
         },
       },
     ]),
-    Project.find({ city: { $regex: new RegExp(`^${escapedName}$`, 'i') } })
+    Project.find(cityMatch)
       .sort({ updatedAt: -1 })
       .limit(5)
       .select('title slug developer status startingPrice cardBanner launchStatus updatedAt')
@@ -225,19 +237,30 @@ export const adminGetCityProjects = asyncHandler(async (req, res, next) => {
     return next(new AppError('City not found', 404));
   }
 
-  const escapedName = city.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const query = {
-    city: { $regex: new RegExp(`^${escapedName}$`, 'i') },
-  };
+  const query = { cityId: city._id };
 
   if (status && status !== 'all') {
     query.status = status;
+  }
+  if (req.query.locality && req.query.locality !== 'all' && req.query.locality !== 'All') {
+    const loc = String(req.query.locality).trim();
+    const locDoc = /^[0-9a-fA-F]{24}$/.test(loc)
+      ? await Locality.findOne({ _id: loc, cityId: city._id }).select('_id').lean()
+      : await Locality.findOne({ cityId: city._id, slug: loc.toLowerCase() }).select('_id').lean();
+    query.localityId = locDoc ? locDoc._id : null;
   }
 
   if (search && search.trim()) {
     const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const regex = new RegExp(escaped, 'i');
-    query.$or = [{ title: regex }, { developer: regex }, { slug: regex }, { microMarket: regex }];
+    const ids = await resolveHierarchySearchIds(search.trim());
+    query.$or = [
+      { title: regex },
+      { developer: regex },
+      { slug: regex },
+      { location: regex },
+      { localityId: { $in: ids.localityIds } },
+    ];
   }
 
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
@@ -298,16 +321,10 @@ export const adminCreateCity = asyncHandler(async (req, res, next) => {
     return next(new AppError(`A city with the name "${normalizedName}" already exists.`, 409));
   }
 
-  // Parse highlights and localities
+  // Parse highlights
   const highlights = parseArray(data.highlights);
-  const localities = parseArray(data.localities);
   const gallery = Array.isArray(data.gallery) ? data.gallery.map((s) => String(s).trim()).filter(Boolean) : [];
-
-  // Determine existing project count
-  const escapedName = normalizedName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const existingProjectCount = await Project.countDocuments({
-    city: { $regex: new RegExp(`^${escapedName}$`, 'i') },
-  });
+  const existingProjectCount = 0;
 
   const city = await City.create({
     name: normalizedName,
@@ -319,7 +336,6 @@ export const adminCreateCity = asyncHandler(async (req, res, next) => {
     shortDescription: (data.shortDescription || '').trim(),
     description: (data.description || '').trim(),
     highlights,
-    localities,
     gallery,
     seo: data.seo || {},
     status: data.status || 'published',
@@ -398,7 +414,6 @@ export const adminUpdateCity = asyncHandler(async (req, res, next) => {
   if (data.shortDescription !== undefined) city.shortDescription = data.shortDescription.trim();
   if (data.description !== undefined) city.description = data.description.trim();
   if (data.highlights !== undefined) city.highlights = parseArray(data.highlights);
-  if (data.localities !== undefined) city.localities = parseArray(data.localities);
   if (data.gallery !== undefined) {
     city.gallery = Array.isArray(data.gallery) ? data.gallery.map((s) => String(s).trim()).filter(Boolean) : [];
   }
@@ -415,11 +430,8 @@ export const adminUpdateCity = asyncHandler(async (req, res, next) => {
     );
   }
 
-  // Recalculate projectCount
-  const escapedNew = newName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  city.projectCount = await Project.countDocuments({
-    city: { $regex: new RegExp(`^${escapedNew}$`, 'i') },
-  });
+  // Recalculate projectCount by ObjectId reference.
+  city.projectCount = await Project.countDocuments({ cityId: city._id });
 
   await city.save();
 
@@ -505,10 +517,7 @@ export const adminTransferProjects = asyncHandler(async (req, res, next) => {
   }
 
   // 4. Find and count affected projects
-  const escapedSourceName = sourceCity.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const projectQuery = {
-    city: { $regex: new RegExp(`^${escapedSourceName}$`, 'i') },
-  };
+  const projectQuery = { cityId: sourceCity._id };
 
   const affectedProjects = await Project.find(projectQuery).select('_id title city').lean();
   const affectedCount = affectedProjects.length;
@@ -526,17 +535,36 @@ export const adminTransferProjects = asyncHandler(async (req, res, next) => {
     });
   }
 
-  // 5. Update projects to use target city canonical name
+  // Projects from another city must land on a valid locality in the target
+  // city. Use the target city's first active locality.
+  const targetLocality = await Locality.findOne({ cityId: targetCity._id, isActive: true })
+    .sort({ displayOrder: 1, name: 1 })
+    .lean();
+  if (!targetLocality) {
+    return next(
+      new AppError(
+        `Target city "${targetCity.name}" has no active localities. Create a locality before transferring projects.`,
+        400
+      )
+    );
+  }
+
+  const locationStrings = buildLocationStrings(targetCity, targetLocality);
+
+  // 5. Update projects to use the target city hierarchy
   const updateResult = await Project.updateMany(projectQuery, {
-    $set: { city: targetCity.name },
+    $set: {
+      cityId: targetCity._id,
+      city: targetCity.name,
+      localityId: targetLocality._id,
+      location: locationStrings.location,
+    },
   });
 
   // 6. Recalculate project counts for both cities
   const [sourceRemaining, targetNewTotal] = await Promise.all([
-    Project.countDocuments({ city: { $regex: new RegExp(`^${escapedSourceName}$`, 'i') } }),
-    Project.countDocuments({
-      city: { $regex: new RegExp(`^${targetCity.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') },
-    }),
+    Project.countDocuments({ cityId: sourceCity._id }),
+    Project.countDocuments({ cityId: targetCity._id }),
   ]);
 
   sourceCity.projectCount = sourceRemaining;
@@ -583,10 +611,7 @@ export const adminDeleteCity = asyncHandler(async (req, res, next) => {
   }
 
   // Check if any projects are still associated with this city
-  const escapedName = city.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const associatedProjectsCount = await Project.countDocuments({
-    city: { $regex: new RegExp(`^${escapedName}$`, 'i') },
-  });
+  const associatedProjectsCount = await Project.countDocuments({ cityId: city._id });
 
   if (associatedProjectsCount > 0) {
     return res.status(400).json({
@@ -602,7 +627,9 @@ export const adminDeleteCity = asyncHandler(async (req, res, next) => {
     });
   }
 
-  // Safe to delete city document - NEVER delete projects
+  // Safe to delete city document and its now-unused hierarchy children.
+  await Locality.deleteMany({ cityId: city._id });
+  await CityPageConfig.deleteMany({ city: city._id });
   await City.findByIdAndDelete(city._id);
 
   res.status(200).json({

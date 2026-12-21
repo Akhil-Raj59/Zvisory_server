@@ -13,7 +13,6 @@ export const createCitySchema = z.object({
   shortDescription: z.string().optional().default(''),
   description: z.string().optional().default(''),
   highlights: z.union([z.array(z.string()), z.string()]).optional().default([]),
-  localities: z.union([z.array(z.string()), z.string()]).optional().default([]),
   gallery: z.array(z.string()).optional().default([]),
   seo: z
     .object({

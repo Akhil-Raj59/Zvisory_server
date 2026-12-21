@@ -54,6 +54,7 @@ export const SEARCH_UNIT_CONFIG_OPTIONS = ['1 BHK', '2 BHK', '3 BHK', '4 BHK', '
 
 export const SEARCH_FILTER_KEYS = [
   'city',
+  'locality',
   'q',
   'status',
   'propertyType',
@@ -65,9 +66,8 @@ export const SEARCH_FILTER_KEYS = [
   'maxPrice',
 ];
 
-// Data guard: a micromarket that is another city name is a dirty record (for
-// example a Hyderabad project saved with microMarket "Chennai"). Such values
-// are never shown as a locality card.
+// Data guard: a locality that is another city name is a dirty record. Such
+// values are never shown as a locality card.
 export const OTHER_CITY_NAMES = [
   'Chennai',
   'Delhi',

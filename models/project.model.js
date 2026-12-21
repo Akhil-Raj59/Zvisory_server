@@ -33,18 +33,26 @@ const projectSchema = new Schema(
       trim: true,
       index: true,
     },
+    // Canonical city name kept in sync from cityId for display and sorting.
     city: {
       type: String,
       required: [true, 'City is required'],
       trim: true,
       index: true,
     },
-    microMarket: {
-      type: String,
-      trim: true,
-      default: '',
+    cityId: {
+      type: Schema.Types.ObjectId,
+      ref: 'City',
+      required: [true, 'City reference is required'],
       index: true,
     },
+    localityId: {
+      type: Schema.Types.ObjectId,
+      ref: 'Locality',
+      required: [true, 'Locality reference is required'],
+      index: true,
+    },
+    // Optional full address / location description. Not used for hierarchy.
     location: {
       type: String,
       trim: true,
@@ -201,7 +209,8 @@ const projectSchema = new Schema(
 );
 
 // Compound indexes for performant multi-filter queries
-projectSchema.index({ status: 1, city: 1, priceNumeric: 1 });
+projectSchema.index({ status: 1, cityId: 1, priceNumeric: 1 });
+projectSchema.index({ status: 1, localityId: 1 });
 projectSchema.index({ status: 1, developer: 1 });
 projectSchema.index({ status: 1, propertyType: 1 });
 projectSchema.index({ status: 1, launchStatus: 1 });
@@ -213,7 +222,6 @@ projectSchema.index(
     title: 'text',
     developer: 'text',
     location: 'text',
-    microMarket: 'text',
     city: 'text',
     keywords: 'text',
   },
@@ -222,8 +230,7 @@ projectSchema.index(
       title: 10,
       keywords: 8,
       developer: 5,
-      microMarket: 4,
-      city: 3,
+      city: 4,
       location: 2,
     },
     name: 'project_text_search_index',

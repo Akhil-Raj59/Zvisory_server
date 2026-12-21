@@ -20,7 +20,7 @@ const filterValue = z.union([z.string(), z.number(), z.null()]);
 export const cityPageConfigSchema = z.object({
   locations: z.array(
     z.object({
-      name: z.string().min(1, 'Location name is required'),
+      locality: z.string().min(1, 'Locality id is required'),
       enabled: z.boolean().optional().default(true),
     })
   ),

@@ -28,7 +28,7 @@ export const getPublicCities = asyncHandler(async (req, res) => {
     City.find(query).lean(),
     Project.aggregate([
       { $match: { status: 'published' } },
-      { $group: { _id: { $toLower: '$city' }, count: { $sum: 1 }, minPrice: { $min: '$priceNumeric' } } },
+      { $group: { _id: '$cityId', count: { $sum: 1 }, minPrice: { $min: '$priceNumeric' } } },
     ]),
   ]);
 
@@ -42,7 +42,7 @@ export const getPublicCities = asyncHandler(async (req, res) => {
   });
 
   let result = cities.map((city) => {
-    const key = (city.name || '').toLowerCase().trim();
+    const key = String(city._id);
     const liveCount = countMap.get(key) || 0;
     const minNumeric = priceMap.get(key);
 
@@ -59,7 +59,6 @@ export const getPublicCities = asyncHandler(async (req, res) => {
       shortDescription: city.shortDescription || '',
       description: city.description || '',
       highlights: city.highlights || [],
-      localities: city.localities || [],
       gallery: city.gallery || [],
       isFeatured: Boolean(city.isFeatured),
       projectCount: liveCount,
@@ -118,10 +117,9 @@ export const getPublicCityBySlug = asyncHandler(async (req, res, next) => {
     return next(new AppError('City not found or is not currently published', 404));
   }
 
-  const escapedName = city.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const publishedProjectsCount = await Project.countDocuments({
     status: 'published',
-    city: { $regex: new RegExp(`^${escapedName}$`, 'i') },
+    cityId: city._id,
   });
 
   res.status(200).json({
@@ -181,10 +179,9 @@ export const getPublicCityProjects = asyncHandler(async (req, res, next) => {
     return next(new AppError('City not found or is not currently published', 404));
   }
 
-  const escapedName = city.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const projectQuery = {
     status: 'published',
-    city: { $regex: new RegExp(`^${escapedName}$`, 'i') },
+    cityId: city._id,
   };
 
   if (propertyType && propertyType !== 'All') {

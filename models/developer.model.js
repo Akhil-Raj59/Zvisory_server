@@ -60,6 +60,15 @@ const developerSchema = new Schema(
       default: 'published',
       index: true,
     },
+    isFeatured: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    displayOrder: {
+      type: Number,
+      default: 0,
+    },
     projectCount: {
       type: Number,
       default: 0,
@@ -75,6 +84,7 @@ const developerSchema = new Schema(
 // Compound indexes
 developerSchema.index({ status: 1, name: 1 });
 developerSchema.index({ status: 1, projectCount: -1 });
+developerSchema.index({ status: 1, isFeatured: 1, displayOrder: 1 });
 
 // Text search index
 developerSchema.index(

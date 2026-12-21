@@ -1,8 +1,39 @@
 import Project from '../models/project.model.js';
 import ProjectDetail from '../models/projectDetail.model.js';
 import City from '../models/city.model.js';
+import Locality from '../models/locality.model.js';
 import asyncHandler from '../middleware/asyncHandler.middleware.js';
 import AppError from '../utils/appError.js';
+import {
+  escapeRegex,
+  resolveHierarchySearchIds,
+  serializeProject,
+} from '../services/locationHierarchy.service.js';
+
+const PROJECT_POPULATE = [
+  { path: 'cityId', select: 'name slug state' },
+  { path: 'localityId', select: 'name slug' },
+];
+
+async function resolveCityFilter(value) {
+  if (!value) return null;
+  const text = String(value).trim();
+  if (!text || text === 'All') return null;
+  if (/^[0-9a-fA-F]{24}$/.test(text)) return City.findById(text).select('_id').lean();
+  return City.findOne({ $or: [{ slug: text.toLowerCase() }, { name: new RegExp(`^${escapeRegex(text)}$`, 'i') }] })
+    .select('_id')
+    .lean();
+}
+
+async function resolveLocalityFilter(value, cityId = null) {
+  if (!value) return null;
+  const text = String(value).trim();
+  if (!text || text === 'All') return null;
+  if (/^[0-9a-fA-F]{24}$/.test(text)) return { _id: text };
+  const regex = new RegExp(`^(?:${escapeRegex(text)}|${escapeRegex(text.replace(/-/g, ' '))})$`, 'i');
+  const filter = { $or: [{ slug: text.toLowerCase() }, { name: regex }], ...(cityId ? { cityId } : {}) };
+  return Locality.findOne(filter).select('_id').lean();
+}
 
 /**
  * Public: Get published projects with multi-filter search, sorting, and pagination
@@ -12,6 +43,7 @@ export const getProjects = asyncHandler(async (req, res) => {
     q,
     search,
     city,
+    locality,
     developer,
     category,
     propertyType,
@@ -29,26 +61,52 @@ export const getProjects = asyncHandler(async (req, res) => {
   // Base query: ONLY published projects for public endpoints
   const query = { status: 'published' };
 
-  // Search keyword (matches title, location, developer, city, microMarket, keywords)
+  // Resolve hierarchy filters to ObjectId references.
+  const cityDoc = await resolveCityFilter(city);
+  if (city && city !== 'All' && !cityDoc) {
+    return res.status(200).json({
+      success: true,
+      count: 0,
+      total: 0,
+      page: Math.max(1, parseInt(page, 10) || 1),
+      totalPages: 1,
+      limit: Math.min(100, Math.max(1, parseInt(limit, 10) || 12)),
+      data: [],
+    });
+  }
+  if (cityDoc) query.cityId = cityDoc._id;
+
+  const localityDoc = await resolveLocalityFilter(locality, cityDoc?._id);
+  if (locality && locality !== 'All' && !localityDoc) {
+    return res.status(200).json({
+      success: true,
+      count: 0,
+      total: 0,
+      page: Math.max(1, parseInt(page, 10) || 1),
+      totalPages: 1,
+      limit: Math.min(100, Math.max(1, parseInt(limit, 10) || 12)),
+      data: [],
+    });
+  }
+  if (localityDoc) query.localityId = localityDoc._id;
+
+  // Search keyword matches project text plus hierarchy names.
   const searchTerm = (q || search || '').trim();
   if (searchTerm) {
     const escapedTerm = searchTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const regex = new RegExp(escapedTerm, 'i');
+    const hierarchyIds = await resolveHierarchySearchIds(searchTerm);
     query.$or = [
       { title: regex },
       { location: regex },
       { city: regex },
-      { microMarket: regex },
       { developer: regex },
       { keywords: regex },
       { secondaryKeywords: regex },
       { categories: regex },
+      { cityId: { $in: hierarchyIds.cityIds } },
+      { localityId: { $in: hierarchyIds.localityIds } },
     ];
-  }
-
-  // City filter
-  if (city && city !== 'All') {
-    query.city = { $regex: new RegExp(`^${city.trim()}$`, 'i') };
   }
 
   // Developer filter
@@ -204,10 +262,16 @@ export const getProjects = asyncHandler(async (req, res) => {
   const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 12));
   const skip = (pageNum - 1) * limitNum;
 
-  const [projects, total] = await Promise.all([
-    Project.find(query).sort(sortOption).skip(skip).limit(limitNum).lean(),
+  const [projectDocs, total] = await Promise.all([
+    Project.find(query)
+      .populate(PROJECT_POPULATE)
+      .sort(sortOption)
+      .skip(skip)
+      .limit(limitNum)
+      .lean(),
     Project.countDocuments(query),
   ]);
+  const projects = projectDocs.map(serializeProject);
 
   res.status(200).json({
     success: true,
@@ -224,7 +288,7 @@ export const getProjects = asyncHandler(async (req, res) => {
  * Public: Get distinct filter options from real published database records
  */
 export const getProjectFilters = asyncHandler(async (_req, res) => {
-  const [cities, developers, propertyTypes, rawCategories, rawUnitConfigs, launchStatuses] =
+  const [cities, developers, propertyTypes, rawCategories, rawUnitConfigs, launchStatuses, localities] =
     await Promise.all([
       Project.distinct('city', { status: 'published' }),
       Project.distinct('developer', { status: 'published' }),
@@ -232,6 +296,7 @@ export const getProjectFilters = asyncHandler(async (_req, res) => {
       Project.distinct('categories', { status: 'published' }),
       Project.distinct('unitConfigurations', { status: 'published' }),
       Project.distinct('launchStatus', { status: 'published' }),
+      Locality.distinct('name', { isActive: true }),
     ]);
 
   // Clean and deduplicate arrays
@@ -242,6 +307,7 @@ export const getProjectFilters = asyncHandler(async (_req, res) => {
     success: true,
     data: {
       cities: cities.filter(Boolean).sort(),
+      localities: localities.filter(Boolean).sort(),
       developers: developers.filter(Boolean).sort(),
       propertyTypes: propertyTypes.filter(Boolean).sort(),
       categories,
@@ -260,14 +326,17 @@ export const getProjectBySlug = asyncHandler(async (req, res, next) => {
   const cleanSlug = slug.toLowerCase().trim();
 
   // Find published project by slug or primary keyword
-  const project = await Project.findOne({
+  const projectDoc = await Project.findOne({
     status: 'published',
     $or: [{ slug: cleanSlug }, { keywords: cleanSlug }],
-  }).lean();
+  })
+    .populate(PROJECT_POPULATE)
+    .lean();
 
-  if (!project) {
+  if (!projectDoc) {
     return next(new AppError('Project not found or is not currently published', 404));
   }
+  const project = serializeProject(projectDoc);
 
   // Fetch full details
   const details = await ProjectDetail.findOne({ projectId: project._id }).lean();
@@ -287,25 +356,28 @@ export const getProjectBySlug = asyncHandler(async (req, res, next) => {
 export const getFeaturedProjects = asyncHandler(async (req, res) => {
   const limit = Math.min(20, Math.max(1, parseInt(req.query.limit, 10) || 6));
 
-  let projects = await Project.find({ status: 'published', featured: true })
+  let projectDocs = await Project.find({ status: 'published', featured: true })
+    .populate(PROJECT_POPULATE)
     .sort({ createdAt: -1 })
     .limit(limit)
     .lean();
 
   // If fewer than limit featured projects, fill with latest published projects
-  if (projects.length < limit) {
-    const additionalLimit = limit - projects.length;
-    const existingIds = projects.map((p) => p._id);
+  if (projectDocs.length < limit) {
+    const additionalLimit = limit - projectDocs.length;
+    const existingIds = projectDocs.map((p) => p._id);
     const additional = await Project.find({
       status: 'published',
       _id: { $nin: existingIds },
     })
+      .populate(PROJECT_POPULATE)
       .sort({ createdAt: -1 })
       .limit(additionalLimit)
       .lean();
 
-    projects = [...projects, ...additional];
+    projectDocs = [...projectDocs, ...additional];
   }
+  const projects = projectDocs.map(serializeProject);
 
   res.status(200).json({
     success: true,
@@ -329,19 +401,21 @@ export const getSimilarProjects = asyncHandler(async (req, res) => {
     return res.status(200).json({ success: true, count: 0, data: [] });
   }
 
-  // Match by same city or same category
-  const similar = await Project.find({
+  // Match by same city reference or same category
+  const similarDocs = await Project.find({
     status: 'published',
     _id: { $ne: current._id },
     $or: [
-      { city: current.city },
+      { cityId: current.cityId },
       { categories: { $in: current.categories } },
       { propertyType: current.propertyType },
     ],
   })
+    .populate(PROJECT_POPULATE)
     .sort({ createdAt: -1 })
     .limit(limit)
     .lean();
+  const similar = similarDocs.map(serializeProject);
 
   // Enrich similar projects with amenities from ProjectDetail for comparison table
   const similarIds = similar.map((p) => p._id);
@@ -368,23 +442,30 @@ export const getSimilarProjects = asyncHandler(async (req, res) => {
 export const getCities = asyncHandler(async (_req, res) => {
   const cityAggregation = await Project.aggregate([
     { $match: { status: 'published' } },
-    { $group: { _id: '$city', count: { $sum: 1 }, minPrice: { $min: '$priceNumeric' } } },
+    { $group: { _id: '$cityId', count: { $sum: 1 }, minPrice: { $min: '$priceNumeric' } } },
     { $sort: { count: -1 } },
   ]);
 
   const masterCities = await City.find().lean();
-  const masterCityMap = new Map(masterCities.map((c) => [c.name.toLowerCase(), c]));
+  const masterCityMap = new Map(masterCities.map((c) => [String(c._id), c]));
 
-  const result = cityAggregation.map((agg) => {
-    const master = masterCityMap.get(agg._id.toLowerCase()) || {};
-    return {
-      name: agg._id,
-      slug: (agg._id || '').toLowerCase().replace(/\s+/g, '-'),
-      count: agg.count,
-      startingPrice: master.startingPrice || (agg.minPrice ? `₹${(agg.minPrice / 10000000).toFixed(2)} Cr*` : '₹1.5 Cr*'),
-      image: master.image || 'https://images.unsplash.com/photo-1570129477492-45c003edd2be?auto=format&fit=crop&w=1600&q=80',
-    };
-  });
+  const result = cityAggregation
+    .map((agg) => {
+      const master = masterCityMap.get(String(agg._id));
+      if (!master) return null;
+      return {
+        name: master.name,
+        slug: master.slug,
+        count: agg.count,
+        startingPrice:
+          master.startingPrice ||
+          (agg.minPrice ? `₹${(agg.minPrice / 10000000).toFixed(2)} Cr*` : '₹1.5 Cr*'),
+        image:
+          master.image ||
+          'https://images.unsplash.com/photo-1570129477492-45c003edd2be?auto=format&fit=crop&w=1600&q=80',
+      };
+    })
+    .filter(Boolean);
 
   res.status(200).json({
     success: true,

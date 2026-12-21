@@ -18,6 +18,7 @@ import {
 import {
   adminDownloadImportTemplate,
   adminBulkImportProjects,
+  adminExportProjects,
 } from '../controllers/admin.import.controller.js';
 
 const router = Router();
@@ -28,6 +29,7 @@ router.use(isLoggedIn, authorizeRoles('ADMIN'));
 // ── Static routes MUST come before :id param routes ──────────────────────────
 // Bulk Excel Import routes
 router.get('/projects/import/template', adminDownloadImportTemplate);
+router.get('/projects/export', adminExportProjects);
 router.post('/projects/import', uploadExcel.single('file'), adminBulkImportProjects);
 router.post('/projects/bulk-seed', adminSeedExcelProjects);
 
