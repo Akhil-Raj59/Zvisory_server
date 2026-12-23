@@ -29,6 +29,7 @@ export const adminGetDevelopers = asyncHandler(async (req, res) => {
   const {
     status,
     search,
+    featured,
     sort = 'newest',
     page = 1,
     limit = 10,
@@ -38,6 +39,12 @@ export const adminGetDevelopers = asyncHandler(async (req, res) => {
 
   if (status && status !== 'all') {
     query.status = status;
+  }
+
+  if (featured === 'true' || featured === '1') {
+    query.isFeatured = true;
+  } else if (featured === 'false' || featured === '0') {
+    query.isFeatured = false;
   }
 
   const searchTerm = (search || '').trim();
@@ -113,6 +120,12 @@ export const adminGetDevelopers = asyncHandler(async (req, res) => {
     oldest: (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
     newest: (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
     updated: (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
+    display_order: (a, b) =>
+      (a.displayOrder ?? 0) - (b.displayOrder ?? 0) || a.name.localeCompare(b.name),
+    featured: (a, b) =>
+      Number(Boolean(b.isFeatured)) - Number(Boolean(a.isFeatured)) ||
+      (a.displayOrder ?? 0) - (b.displayOrder ?? 0) ||
+      a.name.localeCompare(b.name),
   };
 
   const sortFn = sortMap[sort] || sortMap.newest;
@@ -408,6 +421,98 @@ export const adminUpdateDeveloperStatus = asyncHandler(async (req, res, next) =>
     success: true,
     message: `Developer "${developer.name}" status updated to ${developer.status}`,
     data: { id: developer._id, slug: developer.slug, status: developer.status },
+  });
+});
+
+/**
+ * Admin: Add or remove a developer from Top Developers (Featured)
+ * PATCH /api/v1/admin/developers/:id/featured
+ */
+export const adminUpdateDeveloperFeatured = asyncHandler(async (req, res, next) => {
+  const { id } = req.params;
+  const isObjectId = mongoose.Types.ObjectId.isValid(id);
+  const { isFeatured } = req.body || {};
+
+  if (typeof isFeatured !== 'boolean') {
+    return next(new AppError('isFeatured must be a boolean', 400));
+  }
+
+  const developer = await Developer.findOne(
+    isObjectId ? { _id: id } : { slug: id.toLowerCase().trim() }
+  );
+
+  if (!developer) {
+    return next(new AppError('Developer not found', 404));
+  }
+
+  if (isFeatured && !developer.isFeatured) {
+    // Append to the end of the ordered Top Developers list.
+    const last = await Developer.findOne({ isFeatured: true })
+      .sort({ displayOrder: -1 })
+      .select('displayOrder')
+      .lean();
+    developer.displayOrder = last ? (Number(last.displayOrder) || 0) + 1 : 0;
+  }
+
+  if (!isFeatured) {
+    developer.displayOrder = 0;
+  }
+
+  developer.isFeatured = isFeatured;
+  await developer.save();
+
+  res.status(200).json({
+    success: true,
+    message: `Developer "${developer.name}" ${isFeatured ? 'added to' : 'removed from'} Top Developers`,
+    data: {
+      id: developer._id,
+      slug: developer.slug,
+      isFeatured: developer.isFeatured,
+      displayOrder: developer.displayOrder,
+    },
+  });
+});
+
+/**
+ * Admin: Save the display order of featured developers
+ * PUT /api/v1/admin/developers/reorder-featured
+ */
+export const adminReorderFeaturedDevelopers = asyncHandler(async (req, res, next) => {
+  const rawIds = req.body?.ids;
+  const ids = Array.isArray(rawIds) ? rawIds.map(String).filter(Boolean) : null;
+
+  if (!ids || ids.length === 0) {
+    return next(new AppError('ids array is required', 400));
+  }
+
+  if (ids.some((id) => !mongoose.Types.ObjectId.isValid(id))) {
+    return next(new AppError('One or more developer ids are invalid', 400));
+  }
+
+  const featuredDocs = await Developer.find({
+    _id: { $in: ids },
+    isFeatured: true,
+  })
+    .select('_id')
+    .lean();
+  const featuredIds = new Set(featuredDocs.map((doc) => String(doc._id)));
+  const orderedIds = ids.filter((id) => featuredIds.has(id));
+
+  if (orderedIds.length > 0) {
+    await Developer.bulkWrite(
+      orderedIds.map((id, index) => ({
+        updateOne: {
+          filter: { _id: id },
+          update: { $set: { displayOrder: index } },
+        },
+      }))
+    );
+  }
+
+  res.status(200).json({
+    success: true,
+    message: 'Featured developer order updated successfully',
+    data: { ids: orderedIds },
   });
 });
 

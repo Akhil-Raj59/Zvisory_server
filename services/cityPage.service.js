@@ -390,7 +390,8 @@ export async function computeCityInsights(city) {
 
 export async function buildCityPageOverviewData(city, options = {}) {
   const featuredLimit = Math.min(12, Math.max(1, parseInt(options.featuredLimit, 10) || 6));
-  const developerLimit = Math.min(24, Math.max(1, parseInt(options.developerLimit, 10) || 8));
+
+  const developerLimit = Math.min(20, Math.max(1, parseInt(options.developerLimit, 10) || 8));
 
   const [config, insights, featuredDocs] = await Promise.all([
     CityPageConfig.findOne({ city: city._id }).lean(),
@@ -417,11 +418,55 @@ export async function buildCityPageOverviewData(city, options = {}) {
 
   const localityById = new Map(allLocalities.map((item) => [String(item.localityId), item]));
 
+  // City-specific Featured Developers: use the ordered list from City Page Config.
+  // Fall back to the top city developers when the config has no entries.
+  const developerGroupByKey = new Map(
+    developerGroups.map((group) => [normalizeKey(group.name), group])
+  );
+  const configuredEntries = [...(config?.featuredDevelopers || [])]
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    .filter((entry) => entry.developer);
+  let featuredDevelopers = [];
+
+  if (config && Array.isArray(config.featuredDevelopers) && config.featuredDevelopers.length > 0) {
+    const enabledEntries = configuredEntries.filter((entry) => entry.enabled !== false);
+    const developerIds = enabledEntries.map((entry) => entry.developer);
+    const developerDocs = await Developer.find({
+      _id: { $in: developerIds },
+      status: 'published',
+    })
+      .select('name slug logo headquarters shortDescription')
+      .lean();
+    const docById = new Map(developerDocs.map((doc) => [String(doc._id), doc]));
+    featuredDevelopers = enabledEntries
+      .map((entry) => {
+        const doc = docById.get(String(entry.developer));
+        if (!doc) return null;
+        const group = developerGroupByKey.get(normalizeKey(doc.name));
+        return buildDeveloperEntry(group, doc, city.name);
+      })
+      .filter(Boolean);
+  } else {
+    const docByName = new Map();
+    developerDocMap.forEach((doc, key) => {
+      docByName.set(key, doc);
+      docByName.set(normalizeKey(doc.name), doc);
+    });
+    featuredDevelopers = developerGroups
+      .slice(0, developerLimit)
+      .map((group) =>
+        buildDeveloperEntry(
+          group,
+          docByName.get((group.name || '').toLowerCase()) || docByName.get(normalizeKey(group.name)),
+          city.name
+        )
+      );
+  }
+
   let projectsByLocation;
   let projectsByStatus;
   let projectsByType;
   let projectsByPriceRange;
-  let featuredDevelopers;
   let topSearches;
 
   if (config) {
@@ -460,30 +505,6 @@ export async function buildCityPageOverviewData(city, options = {}) {
       .filter((entry) => entry.enabled !== false);
     projectsByPriceRange = await computePriceRangeCounts(baseMatch, enabledPriceRanges);
 
-    const selectedDeveloperIds = [...(config.featuredDevelopers || [])]
-      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-      .filter((entry) => entry.enabled !== false)
-      .map((entry) => String(entry.developer));
-    let selectedDocs = [];
-    if (selectedDeveloperIds.length > 0) {
-      selectedDocs = await Developer.find({ _id: { $in: selectedDeveloperIds } })
-        .select('name slug logo headquarters shortDescription')
-        .lean();
-    }
-    const docById = new Map(selectedDocs.map((doc) => [String(doc._id), doc]));
-    const groupByName = new Map(
-      developerGroups.map((group) => [normalizeKey(group.name), group])
-    );
-    featuredDevelopers = selectedDeveloperIds
-      .map((id) => {
-        const doc = docById.get(id);
-        if (!doc) return null;
-        const group = groupByName.get(normalizeKey(doc.name));
-        if (!group) return null;
-        return buildDeveloperEntry(group, doc, city.name);
-      })
-      .filter(Boolean);
-
     topSearches = [...(config.topSearches || [])]
       .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
       .filter((entry) => entry.enabled !== false)
@@ -496,10 +517,6 @@ export async function buildCityPageOverviewData(city, options = {}) {
     projectsByStatus = allStatuses;
     projectsByType = allPropertyTypes;
     projectsByPriceRange = await computePriceRangeCounts(baseMatch, DEFAULT_PRICE_RANGES);
-    featuredDevelopers = developerGroups.slice(0, developerLimit).map((group) => {
-      const doc = developerDocMap.get((group.name || '').toLowerCase());
-      return buildDeveloperEntry(group, doc, city.name);
-    });
     topSearches = buildTopSearches(city, {
       localities: allLocalities,
       statuses: allStatuses,
