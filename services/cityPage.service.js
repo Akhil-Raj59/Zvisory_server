@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import City from '../models/city.model.js';
 import CityPageConfig from '../models/cityPageConfig.model.js';
 import Developer from '../models/developer.model.js';
@@ -272,7 +273,9 @@ function cleanPublicFilters(filters, cityName) {
 }
 
 function buildDeveloperEntry(group, doc, cityName) {
-  const fallbackSlug = (group.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  const fallbackSlug = (group?.name || doc?.name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-');
   return {
     _id: doc?._id || null,
     id: doc?.slug || fallbackSlug,
@@ -430,13 +433,19 @@ export async function buildCityPageOverviewData(city, options = {}) {
 
   if (config && Array.isArray(config.featuredDevelopers) && config.featuredDevelopers.length > 0) {
     const enabledEntries = configuredEntries.filter((entry) => entry.enabled !== false);
-    const developerIds = enabledEntries.map((entry) => entry.developer);
-    const developerDocs = await Developer.find({
-      _id: { $in: developerIds },
-      status: 'published',
-    })
-      .select('name slug logo headquarters shortDescription')
-      .lean();
+    // Ignore malformed or unknown developer references so one bad entry
+    // cannot crash the whole city overview response.
+    const developerIds = enabledEntries
+      .map((entry) => entry.developer)
+      .filter((id) => Boolean(id) && mongoose.Types.ObjectId.isValid(String(id)));
+    const developerDocs = developerIds.length
+      ? await Developer.find({
+          _id: { $in: developerIds },
+          status: 'published',
+        })
+          .select('name slug logo headquarters shortDescription')
+          .lean()
+      : [];
     const docById = new Map(developerDocs.map((doc) => [String(doc._id), doc]));
     featuredDevelopers = enabledEntries
       .map((entry) => {

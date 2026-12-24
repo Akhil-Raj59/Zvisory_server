@@ -18,6 +18,7 @@ import leadRoutes from './routes/lead.router.js';
 import adminLeadRoutes from './routes/admin.lead.router.js';
 import bankRoutes from './routes/bank.router.js';
 import adminBankRoutes from './routes/admin.bank.router.js';
+import searchRoutes from './routes/search.router.js';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -58,6 +59,7 @@ app.get('/ping', (_req, res) => res.json({ status: 'ok', message: 'Pong' }));
 // API Routes
 app.use('/api/v1/user', userRoutes);
 app.use('/api/v1/projects', projectRoutes);
+app.use('/api/v1/search', searchRoutes);
 app.use('/api/v1/project', projectRoutes); // Backward compatibility
 app.use('/api/v1/admin', adminProjectRoutes);
 app.use('/api/v1/cities', cityRoutes);

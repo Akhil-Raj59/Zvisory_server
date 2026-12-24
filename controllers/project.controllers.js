@@ -4,25 +4,41 @@ import City from '../models/city.model.js';
 import Locality from '../models/locality.model.js';
 import asyncHandler from '../middleware/asyncHandler.middleware.js';
 import AppError from '../utils/appError.js';
+import { escapeRegex, serializeProject } from '../services/locationHierarchy.service.js';
+import { CITY_ALIASES } from '../config/searchAliases.js';
 import {
-  escapeRegex,
-  resolveHierarchySearchIds,
-  serializeProject,
-} from '../services/locationHierarchy.service.js';
+  applyBhkFilter,
+  normalizeText,
+  parseSearchQuery,
+  searchProjectsByText,
+} from '../services/search.service.js';
 
 const PROJECT_POPULATE = [
   { path: 'cityId', select: 'name slug state' },
   { path: 'localityId', select: 'name slug' },
 ];
 
+// List and search cards do not use these fields. Exclude them from list payloads
+// to keep responses small. Detail endpoints still return the full document.
+const PROJECT_LIST_EXCLUDE = '-keywords -secondaryKeywords -seo -gtag -createdBy -updatedBy';
+
+// Filter option values change rarely. Cache them briefly to avoid repeating
+// distinct scans on every search page mount.
+const FILTER_OPTIONS_TTL_MS = 60 * 1000;
+let filterOptionsCache = { data: null, expiresAt: 0 };
+
 async function resolveCityFilter(value) {
   if (!value) return null;
   const text = String(value).trim();
   if (!text || text === 'All') return null;
   if (/^[0-9a-fA-F]{24}$/.test(text)) return City.findById(text).select('_id').lean();
-  return City.findOne({ $or: [{ slug: text.toLowerCase() }, { name: new RegExp(`^${escapeRegex(text)}$`, 'i') }] })
-    .select('_id')
-    .lean();
+  const or = [{ slug: text.toLowerCase() }, { name: new RegExp(`^${escapeRegex(text)}$`, 'i') }];
+  const aliasCity = CITY_ALIASES[normalizeText(text)];
+  if (aliasCity) {
+    or.push({ slug: normalizeText(aliasCity).replace(/\s+/g, '-') });
+    or.push({ name: new RegExp(`^${escapeRegex(aliasCity)}$`, 'i') });
+  }
+  return City.findOne({ $or: or }).select('_id').lean();
 }
 
 async function resolveLocalityFilter(value, cityId = null) {
@@ -92,22 +108,28 @@ export const getProjects = asyncHandler(async (req, res) => {
 
   // Search keyword matches project text plus hierarchy names.
   const searchTerm = (q || search || '').trim();
+  let parsedTextSearch = null;
   if (searchTerm) {
-    const escapedTerm = searchTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(escapedTerm, 'i');
-    const hierarchyIds = await resolveHierarchySearchIds(searchTerm);
-    query.$or = [
-      { title: regex },
-      { location: regex },
-      { city: regex },
-      { developer: regex },
-      { keywords: regex },
-      { secondaryKeywords: regex },
-      { categories: regex },
-      { cityId: { $in: hierarchyIds.cityIds } },
-      { localityId: { $in: hierarchyIds.localityIds } },
-    ];
+    const parsed = parseSearchQuery(searchTerm);
+    if (parsed.bhk) applyBhkFilter(query, parsed.bhk);
+    if (parsed.groups.length > 0) {
+      parsedTextSearch = parsed;
+    } else if (!parsed.bhk) {
+      // A non-empty query with no searchable terms (for example "!!!" or a stopword
+      // such as "the") must not behave like an empty query and return everything.
+      return res.status(200).json({
+        success: true,
+        count: 0,
+        total: 0,
+        page: Math.max(1, parseInt(page, 10) || 1),
+        totalPages: 1,
+        limit: Math.min(100, Math.max(1, parseInt(limit, 10) || 12)),
+        data: [],
+      });
+    }
   }
+  // Keep the hierarchy regex lookup for callers that only use the structured
+  // helpers on other endpoints. Main text search now uses search.service.js.
 
   // Developer filter
   if (developer && developer !== 'All') {
@@ -262,8 +284,30 @@ export const getProjects = asyncHandler(async (req, res) => {
   const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 12));
   const skip = (pageNum - 1) * limitNum;
 
+  if (parsedTextSearch) {
+    const { docs, total } = await searchProjectsByText({
+      parsed: parsedTextSearch,
+      structuralQuery: query,
+      sortOption,
+      explicitSort: Boolean(req.query.sort),
+      page: pageNum,
+      limit: limitNum,
+    });
+    const projects = docs.map(serializeProject);
+    return res.status(200).json({
+      success: true,
+      count: projects.length,
+      total,
+      page: pageNum,
+      totalPages: Math.ceil(total / limitNum) || 1,
+      limit: limitNum,
+      data: projects,
+    });
+  }
+
   const [projectDocs, total] = await Promise.all([
     Project.find(query)
+      .select(PROJECT_LIST_EXCLUDE)
       .populate(PROJECT_POPULATE)
       .sort(sortOption)
       .skip(skip)
@@ -288,6 +332,10 @@ export const getProjects = asyncHandler(async (req, res) => {
  * Public: Get distinct filter options from real published database records
  */
 export const getProjectFilters = asyncHandler(async (_req, res) => {
+  if (filterOptionsCache.data && Date.now() < filterOptionsCache.expiresAt) {
+    return res.status(200).json({ success: true, data: filterOptionsCache.data });
+  }
+
   const [cities, developers, propertyTypes, rawCategories, rawUnitConfigs, launchStatuses, localities] =
     await Promise.all([
       Project.distinct('city', { status: 'published' }),
@@ -303,19 +351,19 @@ export const getProjectFilters = asyncHandler(async (_req, res) => {
   const categories = Array.from(new Set(rawCategories.flat().filter(Boolean))).sort();
   const unitConfigs = Array.from(new Set(rawUnitConfigs.flat().filter(Boolean))).sort();
 
-  res.status(200).json({
-    success: true,
-    data: {
-      cities: cities.filter(Boolean).sort(),
-      localities: localities.filter(Boolean).sort(),
-      developers: developers.filter(Boolean).sort(),
-      propertyTypes: propertyTypes.filter(Boolean).sort(),
-      categories,
-      unitConfigs,
-      launchStatuses: launchStatuses.filter(Boolean).sort(),
-      budgetRanges: ['Under 1 Cr', '1 – 2 Cr', '2 – 3 Cr', '3 – 5 Cr', '5 Cr +'],
-    },
-  });
+  const data = {
+    cities: cities.filter(Boolean).sort(),
+    localities: localities.filter(Boolean).sort(),
+    developers: developers.filter(Boolean).sort(),
+    propertyTypes: propertyTypes.filter(Boolean).sort(),
+    categories,
+    unitConfigs,
+    launchStatuses: launchStatuses.filter(Boolean).sort(),
+    budgetRanges: ['Under 1 Cr', '1 – 2 Cr', '2 – 3 Cr', '3 – 5 Cr', '5 Cr +'],
+  };
+  filterOptionsCache = { data, expiresAt: Date.now() + FILTER_OPTIONS_TTL_MS };
+
+  res.status(200).json({ success: true, data });
 });
 
 /**
